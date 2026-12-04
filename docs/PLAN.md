@@ -509,6 +509,13 @@ update a file, and it doesn't rename existing files or change existing titles.
    page. You can change the kind, number and date, mark a board meeting as the organizing meeting,
    or remove a file. Every change goes to the server, which recomputes the title, the path and the
    warnings. The naming rules exist only in Python.
+   - **A field is saved as it changes:** a choice or checkbox at once, a typed date or number on
+     leaving the field or pressing Enter. The page then reloads the whole batch, because one file's
+     change can clear another's warning or move its suggested number.
+   - **Each field shows where its value came from:** "tunnistettu" while it still has the value read
+     from the file, "ehdotus" for a proposed number.
+   - **Each file is marked Valmis, Ohitetaan or Korjattavaa.** Ohitetaan wins over Korjattavaa,
+     because a skipped file is left out whatever its fields say.
 4. **Confirm.** "Tallenna ja indeksoi" files every ready document under its path and stores the
    confirmed values. Duplicates are left out.
 5. **Index in the background.** The API indexes the filed documents one at a time with the normal
@@ -528,13 +535,17 @@ Measured on the 126 indexed documents, using page 1 alone and no LLM:
 
 So about 1 file in 20 needs a correction, which is what the preview is for.
 
+- **The page read is where the minutes start:** the first of the first three pages whose header names
+  a meeting, or page 1 if none does. E-signed minutes start with the signing service's cover page,
+  which lists the signers and their signing times and has the document's title below them, outside the
+  header. Every indexed document names its meeting in page 1's header, so for them it is page 1.
 - **Kind:** `normalize.meeting_type_in` on the header. A board meeting whose header says
   *ylimääräinen* is an extraordinary board meeting.
 - **Organizing meeting:** the header says *järjestäytymiskokous*, or it is meeting 1 held from
   September on, before its term starts. The second rule is needed because the organizing meetings of
   2024–2026 never use the word; only their folder names do. The new board's first meeting is by
   definition its organizing meeting.
-- **Date:** `normalize.first_date_in_text` on page 1.
+- **Date:** `normalize.first_date_in_text` on that page.
 - **Number,** regular board meetings only: `normalize.MEETING_NUMBER` in the header, as `4/2026`.
   The year in it is the board's term, which must be the date's year or the next one. Without a
   number, the next free one in the term is proposed and marked as a suggestion. That is the highest
@@ -651,7 +662,8 @@ elapsed time), indexed (with a link to the meeting), failed or timed out (with t
 API every 5 s while indexing.
 
 `/lisaa` lists recent batches, so an earlier one can be opened again. An unconfirmed batch can be
-discarded ("Hylkää"). Unconfirmed batches older than 7 days are deleted when the API starts.
+discarded ("Hylkää lisäys") on its page, after a confirmation on the page itself. Unconfirmed batches
+older than 7 days are deleted when the API starts.
 
 ### API
 
@@ -668,6 +680,10 @@ discarded ("Hylkää"). Unconfirmed batches older than 7 days are deleted when t
 
 - **An upload must start with `%PDF-`** and be at most 50 MB. FastAPI needs the `python-multipart`
   package to accept uploads.
+- **A PATCH sends only the fields that changed.** A field left out keeps its value, and `null` clears
+  it. Sending `number` marks it as typed in, so it stops following the date as a suggestion. No field
+  of `FileChanges` has a default in the schema: a default makes the generated TypeScript type require
+  the field, and resending a value the app read earlier can undo a change it made a moment ago.
 - **Requests that change something need a custom header** (`X-Meeting-Indexer: 1`), which the app
   always sends. Without it, any web page open in the same browser could post to `127.0.0.1:8000`.
   With it, the browser has to ask the API's permission first, and the API never gives it. The app is
@@ -713,9 +729,9 @@ confirmed_meetings (
 
 Each step is usable on its own:
 
-1. Detection and the naming rules, as pure functions, with tests for every kind.
+1. Detection and the naming rules, as pure functions, with tests for every kind. ✅
 2. Upload and preview: the tables, the API and the `/lisaa` pages. Nothing is written to `DOCS_ROOT`
-   yet.
+   yet. Until step 3, the batch page says that saving and indexing aren't available yet. ✅
 3. Confirmation: filing, and `confirmed_meetings` used by indexing and `mi refresh`. Afterwards the
    page says to run `mi index`.
 4. Background indexing, the lock and the batch page's progress.

@@ -4,9 +4,22 @@ from datetime import date
 
 import pytest
 
-from meeting_indexer.uploads import Filing, Proposal, detect, filing, problems, suggest_number
+from meeting_indexer.uploads import Filing, Proposal, detect, filing, minutes_start, problems, suggest_number
 
 TODAY = date(2032, 6, 1)
+
+# The cover page a signing service puts before e-signed minutes, laid out as the real one: the title comes
+# after the signers, outside the header, and the signing times aren't Finnish dates.
+SIGNING_COVER = (
+    "Signers:\nName\nThis document package contains:\n- Front page (this page)\n- The original document(s)\n"
+    "- The electronic signatures. These are not visible in the \n"
+    "document, but are electronically integrated.\nthe signed document follows on the next page >\n"
+    "This file is sealed with a digital signature.\n"
+    "The seal is a guarantee for the authenticity \nof the document.\nMethod\nDate\n"
+    "FTN (Mobiilivarmenne) \nFTN (Nordea)\nEsimerkki Puheenjohtaja \nEsimerkki Sihteeri\n"
+    "Syyskokouksen 2031 pöytäkirja ja liitteet\n2031-11-20 18:04:11 \n2031-11-21 07:15:52\n"
+)
+AUTUMN_MEETING = "ESIMERKKISEURA RY Pöytäkirja Yhdistyksen syyskokous Aika: 14.11.2031 klo 13:00"
 
 
 @pytest.mark.parametrize(
@@ -168,6 +181,21 @@ def test_a_proposal_with_problems_cannot_be_filed() -> None:
 )
 def test_detect_reads_the_header(first_page: str, expected: Proposal) -> None:
     assert detect(first_page, TODAY) == expected
+
+
+def test_the_minutes_start_after_a_signing_cover_page() -> None:
+    assert minutes_start([SIGNING_COVER, AUTUMN_MEETING, "2. Kokouksen avaus"]) == AUTUMN_MEETING
+    assert detect(minutes_start([SIGNING_COVER, AUTUMN_MEETING]), TODAY) == Proposal(
+        "autumn_general", date(2031, 11, 14)
+    )
+
+
+def test_the_minutes_start_on_page_one_when_it_names_a_meeting_or_no_page_does() -> None:
+    assert minutes_start([AUTUMN_MEETING, "Hallituksen kokous 4/2031"]) == AUTUMN_MEETING
+    # A scan, or minutes whose header names no meeting: the fields are filled in by hand, as before.
+    assert minutes_start(["", ""]) == ""
+    assert minutes_start([SIGNING_COVER, "2. Kokouksen avaus"]) == SIGNING_COVER
+    assert minutes_start([]) == ""
 
 
 @pytest.mark.parametrize(

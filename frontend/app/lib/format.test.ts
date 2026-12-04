@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { formatDate, formatTime, meetingTypeLabel, yearOf } from "./format";
+import { formatDate, formatDateTime, formatTime, meetingTypeLabel, yearOf } from "./format";
 
 describe("format", () => {
   it("formats dates the Finnish way without a time zone shift", () => {
@@ -12,6 +12,12 @@ describe("format", () => {
   it("formats times with a dot", () => {
     expect(formatTime("18:05:00")).toBe("18.05");
     expect(formatTime(null)).toBeNull();
+  });
+
+  it("formats a moment in local time, the Finnish way", () => {
+    // No offset: the string is read as local time, so the test doesn't depend on the time zone.
+    expect(formatDateTime("2031-12-04T09:05:00")).toBe("4.12.2031 klo 9.05");
+    expect(formatDateTime("2031-03-15T18:30:00")).toBe("15.3.2031 klo 18.30");
   });
 
   it("names meeting types in Finnish", () => {

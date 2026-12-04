@@ -1122,8 +1122,7 @@
           },
           "organizing": {
             "type": "boolean",
-            "title": "Organizing",
-            "default": false
+            "title": "Organizing"
           }
         },
         "additionalProperties": false,

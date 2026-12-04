@@ -166,6 +166,21 @@ def test_a_file_over_the_size_limit_is_refused(
     assert list(uploads_root.iterdir()) == []
 
 
+def test_e_signed_minutes_are_read_from_the_page_after_the_cover_page(client: TestClient, pdf) -> None:
+    cover = "Signers:\nName\nThis document package contains:\n- Front page (this page)\nMethod\nDate"
+    minutes = "ESIMERKKISEURA RY\nPöytäkirja\nYhdistyksen syyskokous\nAika: 14.11.2025 klo 13:00"
+
+    [file] = upload(client, pdf(cover, minutes, "Allekirjoitukset"))["files"]
+
+    assert file["fields"] == {
+        "kind": "autumn_general",
+        "meeting_date": "2025-11-14",
+        "number": None,
+        "organizing": False,
+    }
+    assert file["page_count"] == 3
+
+
 def test_nothing_is_proposed_for_a_scan_or_an_unreadable_file(client: TestClient, pdf) -> None:
     batch = upload(client, pdf("", ""), b"%PDF-1.7 not really a PDF")
 
