@@ -167,18 +167,34 @@ type FileCardProps = {
   onSelect: (fileId: number) => void;
 };
 
+function useFieldFetcher(fileId: number, field: string) {
+  return useFetcher<typeof clientAction>({ key: `file-${fileId}-${field}` });
+}
+
 /** A file with its fields. Each change is saved as it's made: a select or checkbox at once, text on leaving. */
 function FileCard(props: FileCardProps) {
-  // One fetcher per file: changes to different files don't cancel each other.
-  const fetcher = useFetcher<typeof clientAction>();
-  const saving = fetcher.state !== "idle";
+  // One fetcher per field, and one for removing: a new submit interrupts the same fetcher's earlier one, so
+  // a date saved on blur must not share a fetcher with the select clicked right after it.
+  const saveFetchers = {
+    kind: useFieldFetcher(props.file.id, "kind"),
+    meeting_date: useFieldFetcher(props.file.id, "meeting_date"),
+    number: useFieldFetcher(props.file.id, "number"),
+    organizing: useFieldFetcher(props.file.id, "organizing"),
+  };
+  const fetcher = useFieldFetcher(props.file.id, "remove");
+  const allFetchers = [fetcher, ...Object.values(saveFetchers)];
+  const saving = allFetchers.some((f) => f.state !== "idle");
+  const error = allFetchers.find((f) => f.data?.error)?.data?.error;
   const fields = props.file.fields;
   const date = fields.meeting_date ?? "";
   const number = fields.number ?? "";
   const organizingHint = fieldHint(props.file, "organizing");
 
-  function save(field: string, value: string) {
-    fetcher.submit({ intent: "change", fileId: props.file.id, [field]: value }, { method: "post" });
+  function save(field: keyof typeof saveFetchers, value: string) {
+    saveFetchers[field].submit(
+      { intent: "change", fileId: props.file.id, [field]: value },
+      { method: "post" },
+    );
   }
 
   return (
@@ -294,9 +310,9 @@ function FileCard(props: FileCardProps) {
           ))}
         </ul>
       )}
-      {fetcher.data?.error && (
+      {error && (
         <p role="alert" className="mt-3 text-sm text-red-700 dark:text-red-400">
-          {fetcher.data.error}
+          {error}
         </p>
       )}
 
