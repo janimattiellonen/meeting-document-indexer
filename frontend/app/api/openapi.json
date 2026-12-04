@@ -393,6 +393,282 @@
           }
         }
       }
+    },
+    "/api/uploads": {
+      "get": {
+        "summary": "Upload Batches",
+        "description": "The latest batches, newest first.",
+        "operationId": "upload_batches_api_uploads_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/BatchSummary"
+                  },
+                  "type": "array",
+                  "title": "Response Upload Batches Api Uploads Get"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Upload",
+        "description": "Stage PDFs as a new batch and propose their fields. Nothing is written under DOCS_ROOT.\n\n400 if a file isn't a PDF and 413 if one is over 50 MB, with the file's name; nothing is kept then.",
+        "operationId": "upload_api_uploads_post",
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_upload_api_uploads_post"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Batch"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/uploads/{batch_id}": {
+      "get": {
+        "summary": "Upload Batch",
+        "description": "The batch's files with their fields, titles, paths, problems and warnings.",
+        "operationId": "upload_batch_api_uploads__batch_id__get",
+        "parameters": [
+          {
+            "name": "batch_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Batch Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Batch"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Discard Upload Batch",
+        "description": "Discard a batch in preview and its files.",
+        "operationId": "discard_upload_batch_api_uploads__batch_id__delete",
+        "parameters": [
+          {
+            "name": "batch_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Batch Id"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/uploads/{batch_id}/files/{file_id}/pdf": {
+      "get": {
+        "summary": "Staged Pdf",
+        "description": "The uploaded PDF, for the preview, while it's in the holding folder.",
+        "operationId": "staged_pdf_api_uploads__batch_id__files__file_id__pdf_get",
+        "parameters": [
+          {
+            "name": "batch_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Batch Id"
+            }
+          },
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "File Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/uploads/{batch_id}/files/{file_id}": {
+      "patch": {
+        "summary": "Change Upload File",
+        "description": "Change a file's fields. Returns it with its title, path, problems and warnings recomputed.",
+        "operationId": "change_upload_file_api_uploads__batch_id__files__file_id__patch",
+        "parameters": [
+          {
+            "name": "batch_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Batch Id"
+            }
+          },
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "File Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FileChanges"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchFile"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Remove Upload File",
+        "operationId": "remove_upload_file_api_uploads__batch_id__files__file_id__delete",
+        "parameters": [
+          {
+            "name": "batch_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Batch Id"
+            }
+          },
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "File Id"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -436,6 +712,182 @@
           "person_name"
         ],
         "title": "AttendeeView"
+      },
+      "Batch": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "confirmed_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confirmed At"
+          },
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/BatchFile"
+            },
+            "type": "array",
+            "title": "Files"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "created_at",
+          "confirmed_at",
+          "files"
+        ],
+        "title": "Batch"
+      },
+      "BatchFile": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "original_name": {
+            "type": "string",
+            "title": "Original Name"
+          },
+          "page_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Page Count"
+          },
+          "fields": {
+            "$ref": "#/components/schemas/Proposal"
+          },
+          "detected": {
+            "$ref": "#/components/schemas/Proposal"
+          },
+          "number_suggested": {
+            "type": "boolean",
+            "title": "Number Suggested"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
+          "rel_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rel Path"
+          },
+          "problems": {
+            "items": {
+              "type": "string",
+              "enum": [
+                "kind_missing",
+                "date_missing",
+                "date_implausible",
+                "number_missing",
+                "number_invalid",
+                "number_year",
+                "organizing_number"
+              ]
+            },
+            "type": "array",
+            "title": "Problems"
+          },
+          "warnings": {
+            "items": {
+              "$ref": "#/components/schemas/UploadWarning"
+            },
+            "type": "array",
+            "title": "Warnings"
+          },
+          "ready": {
+            "type": "boolean",
+            "title": "Ready"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "original_name",
+          "page_count",
+          "fields",
+          "detected",
+          "number_suggested",
+          "title",
+          "rel_path",
+          "problems",
+          "warnings",
+          "ready"
+        ],
+        "title": "BatchFile"
+      },
+      "BatchSummary": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "confirmed_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confirmed At"
+          },
+          "file_count": {
+            "type": "integer",
+            "title": "File Count"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "created_at",
+          "confirmed_at",
+          "file_count"
+        ],
+        "title": "BatchSummary"
       },
       "Board": {
         "properties": {
@@ -606,6 +1058,77 @@
           "meetings"
         ],
         "title": "BoardYear"
+      },
+      "Body_upload_api_uploads_post": {
+        "properties": {
+          "files": {
+            "items": {
+              "type": "string",
+              "contentMediaType": "application/octet-stream"
+            },
+            "type": "array",
+            "title": "Files"
+          }
+        },
+        "type": "object",
+        "required": [
+          "files"
+        ],
+        "title": "Body_upload_api_uploads_post"
+      },
+      "FileChanges": {
+        "properties": {
+          "kind": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "board",
+                  "board_extraordinary",
+                  "spring_general",
+                  "autumn_general",
+                  "extraordinary"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kind"
+          },
+          "meeting_date": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Meeting Date"
+          },
+          "number": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 20
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Number"
+          },
+          "organizing": {
+            "type": "boolean",
+            "title": "Organizing"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "FileChanges",
+        "description": "The fields to change. A field left out keeps its value; null clears it."
       },
       "HTTPValidationError": {
         "properties": {
@@ -1129,6 +1652,63 @@
         ],
         "title": "PersonSummary"
       },
+      "Proposal": {
+        "properties": {
+          "kind": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "board",
+                  "board_extraordinary",
+                  "spring_general",
+                  "autumn_general",
+                  "extraordinary"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kind"
+          },
+          "meeting_date": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Meeting Date"
+          },
+          "number": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Number"
+          },
+          "organizing": {
+            "type": "boolean",
+            "title": "Organizing",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "kind",
+          "meeting_date"
+        ],
+        "title": "Proposal",
+        "description": "The fields checked in the preview. The number and organizing apply to regular board meetings only."
+      },
       "Role": {
         "properties": {
           "name": {
@@ -1310,6 +1890,66 @@
           "id"
         ],
         "title": "TopicView"
+      },
+      "UploadWarning": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": [
+              "same_file",
+              "same_file_in_batch",
+              "same_meeting",
+              "same_meeting_in_batch",
+              "path_exists",
+              "in_other_batch"
+            ],
+            "title": "Code"
+          },
+          "skips": {
+            "type": "boolean",
+            "title": "Skips"
+          },
+          "meeting_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Meeting Id"
+          },
+          "file_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "File Id"
+          },
+          "batch_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Batch Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "code",
+          "skips"
+        ],
+        "title": "UploadWarning"
       },
       "ValidationError": {
         "properties": {

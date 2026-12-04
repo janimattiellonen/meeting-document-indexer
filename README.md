@@ -161,6 +161,11 @@ Open **http://127.0.0.1:5180**. The dev server forwards `/api` to the API.
   Names on a meeting page link here.
 - **A meeting:** attendance, summary and agenda items with decisions, next to the original PDF.
   Coming from a search result, it opens at the agenda item and at its page in the PDF.
+- **Lisää pöytäkirjoja (add minutes):** upload one or more PDFs. Each file's kind, date and number are
+  read from its first page, and the page proposes a title and a path under `data/documents/`. Check
+  them next to the PDF and correct them. Copies of minutes already in the index are marked as skipped.
+  Saving the files and indexing them isn't built yet, so for now add minutes as described in
+  [Indexing documents](#indexing-documents).
 
 The extracted data can contain mistakes. The original document is always the source.
 
@@ -193,7 +198,7 @@ Settings live in `.env`; [`.env.example`](.env.example) has every setting with i
 - **Backend's database connection:** `DATABASE_URL`. Its password must match `POSTGRES_PASSWORD`.
 - **Ollama:** `OLLAMA_HOST`.
 - **Models:** `LLM_MODEL` and `EMBED_MODEL`.
-- **Documents folder:** `DOCS_ROOT`.
+- **Documents folder:** `DOCS_ROOT`, and `UPLOADS_ROOT`, where uploaded minutes wait until they're filed.
 - **Time limits:** `DOC_TIME_LIMIT_SECONDS` and `MAX_CONSECUTIVE_FAILURES`.
 
 `DATABASE_URL` and `OLLAMA_HOST` must point to this machine; the backend refuses to start otherwise.
@@ -231,6 +236,7 @@ These are planned in [`docs/PLAN.md`](docs/PLAN.md):
 - the board as elected at the general meetings (the board pages use attendance);
 - answers to questions, with links to the source documents;
 - OCR for scanned documents;
+- saving uploaded minutes into the documents folder and indexing them from the app;
 - serving the built web app together with the API, and database backups.
 
 ## Troubleshooting

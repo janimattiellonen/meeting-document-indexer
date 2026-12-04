@@ -8,4 +8,6 @@ export default [
   route("henkilot/:personId", "routes/person.tsx"),
   route("hallitus", "routes/boards.tsx"),
   route("hallitus/:year", "routes/board.tsx"),
+  route("lisaa", "routes/uploads.tsx"),
+  route("lisaa/:batchId", "routes/upload-batch.tsx"),
 ] satisfies RouteConfig;

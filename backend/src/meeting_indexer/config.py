@@ -22,6 +22,8 @@ class Settings(BaseSettings):
 
     database_url: str = "postgresql://meeting_indexer:meeting_indexer@127.0.0.1:5434/meeting_indexer"
     docs_root: Path = Path("data/documents")
+    # Uploads wait here until they're filed: never in docs_root, because `mi index` picks up everything there.
+    uploads_root: Path = Path("data/uploads")
     ollama_host: str = "http://127.0.0.1:11434"
     llm_model: str = "qwen3.8:27b-mlx"
     embed_model: str = "bge-m3"
@@ -31,9 +33,9 @@ class Settings(BaseSettings):
     # Stop a run after this many documents fail in a row: that points at the system, not the files.
     max_consecutive_failures: int = 3
 
-    @field_validator("docs_root")
+    @field_validator("docs_root", "uploads_root")
     @classmethod
-    def resolve_docs_root(cls, value: Path) -> Path:
+    def resolve_from_repo_root(cls, value: Path) -> Path:
         return value if value.is_absolute() else (REPO_ROOT / value).resolve()
 
     # Document content is sent to both of these; they must never point off this machine.

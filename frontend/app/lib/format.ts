@@ -26,6 +26,13 @@ export function formatTime(isoTime: string | null | undefined): string | null {
   return isoTime.slice(0, 5).replace(":", ".");
 }
 
+/** "2026-12-04T12:05:00Z" -> "4.12.2026 klo 14.05", in this computer's time zone. */
+export function formatDateTime(isoDateTime: string): string {
+  const moment = new Date(isoDateTime);
+  const minutes = String(moment.getMinutes()).padStart(2, "0");
+  return `${moment.getDate()}.${moment.getMonth() + 1}.${moment.getFullYear()} klo ${moment.getHours()}.${minutes}`;
+}
+
 export function yearOf(isoDate: string | null | undefined): string {
   return isoDate ? isoDate.slice(0, 4) : "Ei päivämäärää";
 }

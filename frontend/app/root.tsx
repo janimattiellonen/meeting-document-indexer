@@ -94,6 +94,12 @@ function Header() {
             Henkilöt
           </NavLink>
         </nav>
+        <NavLink
+          to="/lisaa"
+          className={(state) => `ml-auto border border-stone-300 dark:border-stone-700 ${link(state)}`}
+        >
+          Lisää pöytäkirjoja
+        </NavLink>
       </div>
     </header>
   );

@@ -164,6 +164,11 @@ HEADER_CHARS = 400
 MEETING_NUMBER = re.compile(r"(?<![\d./-])(\d{1,2}(?:-\d{1,2})?)/((?:19|20)\d\d)(?!\d)")
 # The board's first meeting, where it assigns its roles. Held late in the year, it's the next year's board.
 ORGANIZING_MEETING = re.compile(r"järjestäytymiskokou", re.IGNORECASE)
+# A board meeting outside the numbered series: "Hallituksen ylimääräinen kokous", "Ylimääräinen hallituksen
+# kokous". meeting_type_in() calls it a board meeting; this tells it apart.
+EXTRAORDINARY_BOARD_MEETING = re.compile(
+    r"hallituksen\s+ylimääräi\w*\s+kokou|ylimääräi\w*\s+hallituksen\s+kokou", re.IGNORECASE
+)
 
 
 @dataclass
@@ -173,7 +178,8 @@ class MeetingKind:
     term_year: int | None
 
 
-def _header(first_page: str) -> str:
+def header_text(first_page: str) -> str:
+    """The start of the first page, whitespace collapsed: where the minutes state what meeting they are."""
     return re.sub(r"\s+", " ", first_page[:HEADER_CHARS])
 
 
@@ -193,7 +199,7 @@ def classify_meeting(
     meeting number ("1/2026" can be held in December 2025), except that an organizing meeting held in the
     autumn is the next year's board. For other meetings, and without a number, it's the year of the date.
     """
-    header = _header(first_page)
+    header = header_text(first_page)
     meeting_type = meeting_type_in(header) or meeting_type_in(title) or model_type
     number = MEETING_NUMBER.search(header) or MEETING_NUMBER.search(title)
     number_year = int(number.group(2)) if number else None

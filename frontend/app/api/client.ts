@@ -3,7 +3,9 @@ import createClient from "openapi-fetch";
 import type { components, paths } from "./schema";
 
 // Relative URLs: the dev server proxies /api to the backend (vite.config.ts).
-export const api = createClient<paths>({ baseUrl: "" });
+// The API refuses changes without the X-Meeting-Indexer header, so that another web page open in the same
+// browser can't make them: it can post a form to the API, but it can't add a header.
+export const api = createClient<paths>({ baseUrl: "", headers: { "X-Meeting-Indexer": "1" } });
 
 export type MeetingHit = components["schemas"]["MeetingHit"];
 export type TopicHit = components["schemas"]["TopicHit"];
@@ -19,10 +21,22 @@ export type Board = components["schemas"]["Board"];
 export type BoardMember = components["schemas"]["BoardMember"];
 export type BoardYear = components["schemas"]["BoardYear"];
 export type Role = components["schemas"]["Role"];
+export type Batch = components["schemas"]["Batch"];
+export type BatchFile = components["schemas"]["BatchFile"];
+export type BatchSummary = components["schemas"]["BatchSummary"];
+export type FileChanges = components["schemas"]["FileChanges"];
+export type UploadWarning = components["schemas"]["UploadWarning"];
+export type UploadKind = NonNullable<BatchFile["fields"]["kind"]>;
+export type UploadProblem = BatchFile["problems"][number];
 
 export function documentUrl(documentId: number, page?: number | null): string {
   const url = `/api/documents/${documentId}/file`;
   return page ? `${url}#page=${page}` : url;
+}
+
+/** An uploaded PDF, while it waits in the preview. */
+export function stagedPdfUrl(batchId: string, fileId: number): string {
+  return `/api/uploads/${batchId}/files/${fileId}/pdf`;
 }
 
 /** Throws a 404/500 Response so the route's ErrorBoundary shows it. */
