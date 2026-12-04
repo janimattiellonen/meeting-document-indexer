@@ -537,7 +537,15 @@ So about 1 file in 20 needs a correction, which is what the preview is for.
 - **Number,** regular board meetings only: `normalize.MEETING_NUMBER` in the header, as `4/2026`.
   The year in it is the board's term, which must be the date's year or the next one. Without a
   number, the next free one in the term is proposed and marked as a suggestion. That is the highest
-  stored number plus one, counting the files earlier in the batch.
+  number taken in the term plus one. A number is taken when it is in `meetings`, in
+  `confirmed_meetings` (a filed file that is still `pending` has no row in `meetings` yet) or on a
+  file earlier in the batch. The term of a file without a number is the year of its date. A file marked
+  organizing gets `1/<term>`, where the term is the year after the date's from September on (as in the
+  rule above) and the date's year otherwise.
+- **Only meeting 1 can be the organizing meeting.** The mark is valid for a board meeting numbered
+  `1/<term>`, and any other number with it is an error that blocks the confirmation. Marking a file
+  organizing doesn't change a number already there; it only fills in `1/<term>` when the number is
+  empty.
 - **No text layer** (a scan): nothing is detected, and you fill in the fields. The document is filed
   and recorded as `no_text`, as today. Its confirmed values are stored for when OCR exists.
 - **A file can be saved** once it has a kind and a date, and a regular board meeting also needs a
