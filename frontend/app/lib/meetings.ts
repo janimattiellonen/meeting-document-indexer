@@ -39,6 +39,9 @@ export function parseMeetingParams(params: URLSearchParams): { page: number | nu
 }
 
 function parsePositiveInteger(value: string | null): number | null {
+  if (value === null || !/^[1-9]\d*$/.test(value)) {
+    return null;
+  }
   const number = Number(value);
-  return Number.isInteger(number) && number > 0 ? number : null;
+  return Number.isSafeInteger(number) ? number : null;
 }

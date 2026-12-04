@@ -38,7 +38,10 @@ describe("parseMeetingParams", () => {
     expect(parse("")).toEqual({ page: null, topicId: null });
   });
 
-  it.each(["0", "-2", "1.5", "abc"])("ignores the value %s", (value) => {
-    expect(parse(`sivu=${value}&kohta=${value}`)).toEqual({ page: null, topicId: null });
-  });
+  it.each(["0", "-2", "1.5", "abc", "1e2", "0x10", "%203", "%2B3", "1e21", "007", "9007199254740993"])(
+    "ignores the value %s",
+    (value) => {
+      expect(parse(`sivu=${value}&kohta=${value}`)).toEqual({ page: null, topicId: null });
+    },
+  );
 });
