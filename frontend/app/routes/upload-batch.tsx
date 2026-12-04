@@ -184,13 +184,16 @@ function FileCard(props: FileCardProps) {
   const fetcher = useFieldFetcher(props.file.id, "remove");
   const allFetchers = [fetcher, ...Object.values(saveFetchers)];
   const saving = allFetchers.some((f) => f.state !== "idle");
-  const error = allFetchers.find((f) => f.data?.error)?.data?.error;
+  // Only the latest save's error: an old one would otherwise outlive a later save that worked.
+  const [lastField, setLastField] = useState<keyof typeof saveFetchers | "remove">("remove");
+  const error = (lastField === "remove" ? fetcher : saveFetchers[lastField]).data?.error;
   const fields = props.file.fields;
   const date = fields.meeting_date ?? "";
   const number = fields.number ?? "";
   const organizingHint = fieldHint(props.file, "organizing");
 
   function save(field: keyof typeof saveFetchers, value: string) {
+    setLastField(field);
     saveFetchers[field].submit(
       { intent: "change", fileId: props.file.id, [field]: value },
       { method: "post" },
@@ -317,7 +320,7 @@ function FileCard(props: FileCardProps) {
       )}
 
       {props.editable && (
-        <fetcher.Form method="post" className="mt-3">
+        <fetcher.Form method="post" className="mt-3" onSubmit={() => setLastField("remove")}>
           <input type="hidden" name="fileId" value={props.file.id} />
           <button type="submit" name="intent" value="remove" className="text-sm text-stone-500 underline">
             Poista lisäyksestä
