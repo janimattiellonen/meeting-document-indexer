@@ -20,11 +20,13 @@ from psycopg.types.json import Jsonb
 
 from meeting_indexer.limits import run_with_time_limit
 from meeting_indexer.uploads import (
+    OPENING_PAGES,
     Problem,
     Proposal,
     UploadKind,
     detect,
     filing,
+    minutes_start,
     parse_number,
     problems,
     suggest_number,
@@ -34,7 +36,7 @@ log = logging.getLogger(__name__)
 
 MAX_FILE_BYTES = 50 * 1024 * 1024
 PDF_SIGNATURE = b"%PDF-"
-# Reading page 1 takes well under a second, but a malformed PDF can hang PyMuPDF.
+# Reading the opening pages takes well under a second, but a malformed PDF can hang PyMuPDF.
 READ_SECONDS = 30
 
 WarningCode = Literal[
@@ -114,10 +116,11 @@ def staged_path(uploads_root: Path, batch_id: UUID, file_id: int) -> Path:
     return uploads_root / str(batch_id) / f"{file_id}.pdf"
 
 
-def read_first_page(path: Path) -> tuple[str, int]:
-    """Page 1's text and the number of pages. Module-level, so it can run in the time-limited worker."""
+def read_opening_pages(path: Path) -> tuple[list[str], int]:
+    """The text of the first OPENING_PAGES pages and the number of pages. Module-level, so it can run in the
+    time-limited worker."""
     with pymupdf.open(path) as pdf:
-        return (str(pdf[0].get_text()) if pdf.page_count else ""), pdf.page_count
+        return [str(pdf[n].get_text()) for n in range(min(OPENING_PAGES, pdf.page_count))], pdf.page_count
 
 
 def create_batch(conn: psycopg.Connection, uploads_root: Path, incoming: list[Incoming], today: date) -> UUID:
@@ -135,8 +138,8 @@ def create_batch(conn: psycopg.Connection, uploads_root: Path, incoming: list[In
         taken = taken_numbers(conn)
         with conn.transaction():
             conn.execute("INSERT INTO upload_batches (id) VALUES (%s)", (batch_id,))
-            for (path, item), digest, (text, page_count) in zip(staged, hashes, read, strict=True):
-                detected = detect(text, today)
+            for (path, item), digest, (pages, page_count) in zip(staged, hashes, read, strict=True):
+                detected = detect(minutes_start(pages), today)
                 suggestion = suggest_number(detected, taken)
                 fields = replace(detected, number=suggestion) if suggestion else detected
                 file_id = _insert_file(conn, batch_id, item.name, digest, page_count, detected, fields)
@@ -424,14 +427,14 @@ def _stage(item: Incoming, target: Path) -> str:
     return digest.hexdigest()
 
 
-def _read(path: Path) -> tuple[str, int | None]:
-    """Page 1's text and the page count. Nothing when the file can't be read: like a scan, it's then
-    filled in by hand in the preview."""
+def _read(path: Path) -> tuple[list[str], int | None]:
+    """The opening pages' text and the page count. Nothing when the file can't be read: like a scan, it's
+    then filled in by hand in the preview."""
     try:
-        return run_with_time_limit(read_first_page, path, seconds=READ_SECONDS)
+        return run_with_time_limit(read_opening_pages, path, seconds=READ_SECONDS)
     except Exception as e:
         log.warning("could not read %s: %s", path.name, e)
-        return "", None
+        return [], None
 
 
 def _insert_file(
