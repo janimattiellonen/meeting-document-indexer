@@ -587,6 +587,12 @@ A file is left out, with a warning in the preview, when:
   `documents` yet;
 - **the same meeting is already indexed.** That means a board meeting with the same number, a spring
   or autumn meeting of the same year, or an extraordinary meeting of the same kind on the same date.
+  An extraordinary board meeting is stored as type `board` with no number, so it matches on type
+  `board`, no number and the same date. The meeting can be in `meetings` or only in
+  `confirmed_meetings`, when it was filed by an earlier upload and is still `pending`. This is the
+  same idea as `db.SAME_MINUTES` (type, date, number), with one intended difference: a spring or
+  autumn meeting is matched by year, not date, because the association holds each once a year and a
+  misread date shouldn't let a second copy through.
   The warning links to that meeting. Different exports of the same minutes have different bytes
   (3 of the 4 loose 2026 files at the top of `data/documents/`), so the hash alone doesn't catch
   them;
