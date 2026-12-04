@@ -193,7 +193,7 @@ Settings live in `.env`; [`.env.example`](.env.example) has every setting with i
 - **Backend's database connection:** `DATABASE_URL`. Its password must match `POSTGRES_PASSWORD`.
 - **Ollama:** `OLLAMA_HOST`.
 - **Models:** `LLM_MODEL` and `EMBED_MODEL`.
-- **Documents folder:** `DOCS_ROOT`.
+- **Documents folder:** `DOCS_ROOT`, and `UPLOADS_ROOT`, where uploaded minutes wait until they're filed.
 - **Time limits:** `DOC_TIME_LIMIT_SECONDS` and `MAX_CONSECUTIVE_FAILURES`.
 
 `DATABASE_URL` and `OLLAMA_HOST` must point to this machine; the backend refuses to start otherwise.

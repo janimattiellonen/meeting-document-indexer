@@ -1,0 +1,403 @@
+"""Uploading minutes and checking them in the preview (docs/PLAN.md §12), against the test database.
+
+All names and content are invented.
+"""
+
+import hashlib
+from collections.abc import Iterator
+from datetime import date
+from pathlib import Path
+from uuid import uuid4
+
+import psycopg
+import pytest
+from fastapi.testclient import TestClient
+from helpers import MODEL, PAGE_2, FakeAnalyzer, fake_meeting, write_pdf
+
+from meeting_indexer import batches
+from meeting_indexer.api import create_app
+from meeting_indexer.batches import meeting_key
+from meeting_indexer.config import Settings
+from meeting_indexer.indexer import index_file
+
+APP_HEADER = {"X-Meeting-Indexer": "1"}
+BOARD_4 = "Esimerkkiseura ry PÖYTÄKIRJA 4/2026\nHallituksen kokous\nAika: 12.5.2026 klo 18.00"
+
+
+@pytest.fixture
+def docs_root(tmp_path: Path) -> Path:
+    return tmp_path / "documents"
+
+
+@pytest.fixture
+def uploads_root(tmp_path: Path) -> Path:
+    return tmp_path / "uploads"
+
+
+@pytest.fixture
+def client(
+    conn: psycopg.Connection, database_url: str, docs_root: Path, uploads_root: Path
+) -> Iterator[TestClient]:
+    """conn empties the tables after each test."""
+    settings = Settings(
+        _env_file=None,  # pyright: ignore[reportCallIssue]
+        database_url=database_url,
+        docs_root=docs_root,
+        uploads_root=uploads_root,
+    )
+    with TestClient(create_app(settings), headers=APP_HEADER) as test_client:
+        yield test_client
+
+
+@pytest.fixture
+def pdf(tmp_path: Path):
+    """The bytes of a PDF with these pages. Different text gives different bytes: another export."""
+
+    def make(*pages: str) -> bytes:
+        return write_pdf(tmp_path / "made" / f"{uuid4()}.pdf", list(pages)).read_bytes()
+
+    return make
+
+
+def upload(client: TestClient, *files: bytes) -> dict:
+    response = client.post(
+        "/api/uploads",
+        files=[
+            ("files", (f"tiedosto{n}.pdf", content, "application/pdf")) for n, content in enumerate(files)
+        ],
+    )
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def change(client: TestClient, batch: dict, file: dict, **changes: object) -> dict:
+    response = client.patch(f"/api/uploads/{batch['id']}/files/{file['id']}", json=changes)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def index_board_meeting(
+    conn: psycopg.Connection, docs_root: Path, number: str, day: date
+) -> tuple[int, bytes]:
+    """Index a board meeting through the real pipeline; returns its meeting id and the file's bytes."""
+    first_page = f"Hallituksen kokous {number}\nAika: {day.day}.{day.month}.{day.year}"
+    path = write_pdf(docs_root / "2026" / f"hallitus-{number.replace('/', '-')}.pdf", [first_page, PAGE_2])
+    meeting = fake_meeting(title=f"Hallituksen kokous {number}", date=day.isoformat())
+    index_file(conn, path, docs_root, FakeAnalyzer(meeting), MODEL)
+    row = conn.execute("SELECT id FROM meetings WHERE meeting_number = %s", (number,)).fetchone()
+    assert row is not None
+    return row[0], path.read_bytes()
+
+
+def codes(file: dict) -> list[str]:
+    return [w["code"] for w in file["warnings"]]
+
+
+def test_an_upload_is_staged_with_its_proposed_title_and_path(
+    client: TestClient, pdf, docs_root: Path
+) -> None:
+    content = pdf(BOARD_4, "2. Seuran verkkosivut")
+
+    batch = upload(client, content)
+
+    [file] = batch["files"]
+    assert file["fields"] == {
+        "kind": "board",
+        "meeting_date": "2026-05-12",
+        "number": "4/2026",
+        "organizing": False,
+    }
+    assert file["detected"] == file["fields"]
+    assert file["number_suggested"] is False
+    assert (file["title"], file["rel_path"]) == (
+        "Hallituksen kokous 4/2026",
+        "2026/4-2026/4_2026 Pöytäkirja.pdf",
+    )
+    assert (file["original_name"], file["page_count"]) == ("tiedosto0.pdf", 2)
+    assert (file["problems"], file["warnings"], file["ready"]) == ([], [], True)
+    assert batch["confirmed_at"] is None
+    # Staged for the preview; nothing is written to the documents folder before confirmation.
+    staged = client.get(f"/api/uploads/{batch['id']}/files/{file['id']}/pdf")
+    assert (staged.headers["content-type"], staged.content) == ("application/pdf", content)
+    assert staged.headers["content-disposition"].startswith("inline")
+    assert not docs_root.exists()
+    assert [(b["id"], b["file_count"]) for b in client.get("/api/uploads").json()] == [(batch["id"], 1)]
+
+
+def test_changes_need_the_app_header(client: TestClient, pdf) -> None:
+    files = [("files", ("a.pdf", pdf(BOARD_4), "application/pdf"))]
+    assert client.post("/api/uploads", files=files, headers={"X-Meeting-Indexer": ""}).status_code == 403
+    assert client.get("/api/uploads").json() == []
+
+    batch = upload(client, pdf(BOARD_4))
+    assert client.delete(f"/api/uploads/{batch['id']}", headers={"X-Meeting-Indexer": "0"}).status_code == 403
+    assert client.get(f"/api/uploads/{batch['id']}", headers={"X-Meeting-Indexer": ""}).status_code == 200
+
+
+def test_a_file_that_is_not_a_pdf_refuses_the_whole_upload(
+    client: TestClient, pdf, uploads_root: Path
+) -> None:
+    files = [
+        ("files", ("a.pdf", pdf(BOARD_4), "application/pdf")),
+        ("files", ("muistio.txt", b"Muistio", "text/plain")),
+    ]
+
+    response = client.post("/api/uploads", files=files)
+
+    assert (response.status_code, response.json()["detail"]) == (
+        400,
+        {"reason": "not_pdf", "file": "muistio.txt"},
+    )
+    assert client.get("/api/uploads").json() == []
+    assert list(uploads_root.iterdir()) == []
+
+
+def test_a_file_over_the_size_limit_is_refused(
+    client: TestClient, pdf, uploads_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(batches, "MAX_FILE_BYTES", 100)
+
+    response = client.post("/api/uploads", files=[("files", ("iso.pdf", pdf(BOARD_4), "application/pdf"))])
+
+    assert (response.status_code, response.json()["detail"]) == (
+        413,
+        {"reason": "too_large", "file": "iso.pdf"},
+    )
+    assert list(uploads_root.iterdir()) == []
+
+
+def test_nothing_is_proposed_for_a_scan_or_an_unreadable_file(client: TestClient, pdf) -> None:
+    batch = upload(client, pdf("", ""), b"%PDF-1.7 not really a PDF")
+
+    for file in batch["files"]:
+        assert file["fields"] == {"kind": None, "meeting_date": None, "number": None, "organizing": False}
+        assert (file["problems"], file["title"], file["ready"]) == (
+            ["kind_missing", "date_missing"],
+            None,
+            False,
+        )
+    assert [f["page_count"] for f in batch["files"]] == [2, None]
+
+
+def test_the_fields_can_be_filled_in_and_cleared(client: TestClient, pdf) -> None:
+    batch = upload(client, pdf("", ""))
+    [file] = batch["files"]
+
+    file = change(client, batch, file, kind="spring_general", meeting_date="2026-04-25")
+    assert (file["title"], file["rel_path"], file["ready"]) == (
+        "Yhdistyksen kevätkokous 2026",
+        "2026/Kevätkokous 2026/Kevätkokouksen 2026 pöytäkirja.pdf",
+        True,
+    )
+    assert file["detected"]["kind"] is None
+
+    file = change(client, batch, file, meeting_date=None)
+    assert (file["problems"], file["fields"]["kind"]) == (["date_missing"], "spring_general")
+
+
+@pytest.mark.parametrize(
+    "changes", [{"kind": "other"}, {"meeting_date": "25.4.2026"}, {"organizing": None}, {"title": "x"}]
+)
+def test_invalid_changes_are_refused(client: TestClient, pdf, changes: dict) -> None:
+    batch = upload(client, pdf(BOARD_4))
+    file_id = batch["files"][0]["id"]
+    assert client.patch(f"/api/uploads/{batch['id']}/files/{file_id}", json=changes).status_code == 422
+
+
+def test_a_board_meeting_without_a_number_gets_the_next_free_one(
+    client: TestClient, conn: psycopg.Connection, pdf, docs_root: Path
+) -> None:
+    index_board_meeting(conn, docs_root, "3/2026", date(2026, 4, 2))
+    # Filed by an earlier upload and waiting to be indexed: taken too.
+    conn.execute(
+        "INSERT INTO confirmed_meetings VALUES ('abc', 'Hallituksen kokous 4/2026', 'board', '4/2026', 2026,"
+        " '2026-05-12', now())"
+    )
+
+    batch = upload(
+        client,
+        pdf("Hallituksen kokous\nAika: 10.9.2026"),
+        pdf("Hallituksen kokous\nAika: 1.10.2026"),
+    )
+
+    assert [f["fields"]["number"] for f in batch["files"]] == ["5/2026", "6/2026"]
+    assert [f["number_suggested"] for f in batch["files"]] == [True, True]
+    assert [f["detected"]["number"] for f in batch["files"]] == [None, None]
+    assert [f["ready"] for f in batch["files"]] == [True, True]
+
+
+def test_a_suggested_number_follows_the_fields_until_one_is_typed(client: TestClient, pdf) -> None:
+    batch = upload(client, pdf("Hallituksen kokous\nAika: 10.11.2026"))
+    [file] = batch["files"]
+    assert (file["fields"]["number"], file["number_suggested"]) == ("1/2026", True)
+
+    # Held in the autumn, the organizing meeting is the next year's board.
+    file = change(client, batch, file, organizing=True)
+    assert (file["fields"]["number"], file["number_suggested"]) == ("1/2027", True)
+    assert file["rel_path"] == "2027/1-2027 (järjestäytymiskokous)/1_2027 Järjestäytymiskokous pöytäkirja.pdf"
+
+    file = change(client, batch, file, organizing=False, number="7/2026")
+    assert (file["fields"]["number"], file["number_suggested"]) == ("7/2026", False)
+    file = change(client, batch, file, meeting_date="2026-11-03", organizing=True)
+    assert (file["fields"]["number"], file["problems"]) == ("7/2026", ["organizing_number"])
+
+
+def test_marking_the_meeting_organizing_keeps_a_number_read_from_the_file(client: TestClient, pdf) -> None:
+    batch = upload(client, pdf(BOARD_4))
+
+    file = change(client, batch, batch["files"][0], organizing=True)
+
+    assert (file["fields"]["number"], file["problems"], file["ready"]) == (
+        "4/2026",
+        ["organizing_number"],
+        False,
+    )
+
+
+def test_duplicates_are_left_out_with_a_warning(
+    client: TestClient, conn: psycopg.Connection, pdf, docs_root: Path
+) -> None:
+    meeting_id, indexed = index_board_meeting(conn, docs_root, "3/2026", date(2026, 4, 2))
+    new = pdf("Hallituksen kokous 5/2026\nAika: 4.6.2026")
+
+    batch = upload(
+        client,
+        indexed,  # the same file as the indexed meeting
+        pdf("Esimerkkiseura ry\nHallituksen kokous 3/2026\nAika: 2.4.2026"),  # another export of it
+        new,
+        new,
+        pdf("Esimerkkiseura ry\nHallituksen kokous 05/2026\nAika: 4.6.2026"),  # another export of the third
+    )
+
+    files = batch["files"]
+    assert [codes(f) for f in files] == [
+        ["same_file"],
+        ["same_meeting"],
+        [],
+        ["same_file_in_batch"],
+        ["same_meeting_in_batch"],
+    ]
+    assert [w["meeting_id"] for f in files[:2] for w in f["warnings"]] == [meeting_id, meeting_id]
+    assert [w["file_id"] for f in files[3:] for w in f["warnings"]] == [files[2]["id"], files[2]["id"]]
+    assert [f["ready"] for f in files] == [False, False, True, False, False]
+    # Correcting a misread number clears the warning.
+    assert change(client, batch, files[4], number="6/2026")["ready"] is True
+
+
+def test_a_meeting_waiting_to_be_indexed_is_a_duplicate_too(
+    client: TestClient, conn: psycopg.Connection, pdf
+) -> None:
+    filed = pdf("Hallituksen kokous 2/2026\nAika: 3.3.2026")
+    conn.execute(
+        "INSERT INTO confirmed_meetings VALUES (%s, 'Hallituksen kokous 2/2026', 'board', '2/2026', 2026,"
+        " '2026-03-03', now()), ('def', 'Yhdistyksen kevätkokous 2026', 'spring_general', NULL, 2026,"
+        " '2026-04-20', now())",
+        (hashlib.sha256(filed).hexdigest(),),
+    )
+
+    # The spring meeting is matched by its year: the association holds one a year.
+    batch = upload(client, filed, pdf("Yhdistyksen kevätkokous 2026\nAika: 25.4.2026"))
+
+    assert [(codes(f), f["warnings"][0]["meeting_id"]) for f in batch["files"]] == [
+        (["same_file"], None),
+        (["same_meeting"], None),
+    ]
+
+
+def test_a_file_already_at_the_target_path_is_left_out(client: TestClient, pdf, docs_root: Path) -> None:
+    write_pdf(docs_root / "2026" / "Syyskokous 2026" / "Syyskokouksen 2026 pöytäkirja.pdf", ["Syyskokous"])
+
+    batch = upload(client, pdf("Syyskokouksen pöytäkirja 7.11.2026"))
+
+    assert (codes(batch["files"][0]), batch["files"][0]["ready"]) == (["path_exists"], False)
+
+
+def test_a_file_in_another_batch_in_preview_is_flagged_but_not_left_out(client: TestClient, pdf) -> None:
+    content = pdf(BOARD_4)
+    first = upload(client, content)
+
+    second = upload(client, content)
+
+    [file] = second["files"]
+    assert file["warnings"] == [
+        {
+            "code": "in_other_batch",
+            "skips": False,
+            "meeting_id": None,
+            "file_id": None,
+            "batch_id": first["id"],
+        }
+    ]
+    assert file["ready"] is True
+    assert codes(client.get(f"/api/uploads/{first['id']}").json()["files"][0]) == ["in_other_batch"]
+    assert client.delete(f"/api/uploads/{first['id']}").status_code == 204
+    assert client.get(f"/api/uploads/{second['id']}").json()["files"][0]["warnings"] == []
+
+
+def test_files_can_be_removed_and_a_batch_discarded(client: TestClient, pdf, uploads_root: Path) -> None:
+    batch = upload(client, pdf(BOARD_4), pdf("Syyskokouksen pöytäkirja 7.11.2026"))
+    removed, kept = batch["files"]
+    url = f"/api/uploads/{batch['id']}"
+
+    assert client.delete(f"{url}/files/{removed['id']}").status_code == 204
+
+    assert [f["id"] for f in client.get(url).json()["files"]] == [kept["id"]]
+    assert client.get(f"{url}/files/{removed['id']}/pdf").status_code == 404
+    assert client.delete(f"{url}/files/{removed['id']}").status_code == 404
+
+    assert client.delete(url).status_code == 204
+
+    assert client.get(url).status_code == 404
+    assert not (uploads_root / batch["id"]).exists()
+    assert client.delete(url).status_code == 404
+
+
+def test_a_confirmed_batch_can_no_longer_be_changed(
+    client: TestClient, conn: psycopg.Connection, pdf
+) -> None:
+    batch = upload(client, pdf(BOARD_4))
+    file_url = f"/api/uploads/{batch['id']}/files/{batch['files'][0]['id']}"
+    conn.execute("UPDATE upload_batches SET confirmed_at = now()")
+
+    assert client.patch(file_url, json={"number": "5/2026"}).status_code == 409
+    assert client.delete(file_url).status_code == 409
+    assert client.delete(f"/api/uploads/{batch['id']}").status_code == 409
+
+
+def test_unknown_batches_and_files_are_404(client: TestClient, pdf) -> None:
+    batch = upload(client, pdf(BOARD_4))
+    other = upload(client, pdf(BOARD_4))
+
+    assert client.get(f"/api/uploads/{uuid4()}").status_code == 404
+    assert client.get("/api/uploads/not-a-batch").status_code == 422
+    # A file is only reachable through its own batch.
+    assert client.get(f"/api/uploads/{other['id']}/files/{batch['files'][0]['id']}/pdf").status_code == 404
+    assert (
+        client.patch(f"/api/uploads/{other['id']}/files/{batch['files'][0]['id']}", json={}).status_code
+        == 404
+    )
+
+
+@pytest.mark.parametrize(
+    ("a", "b", "same"),
+    [
+        (("board", "4/2026", date(2026, 5, 12)), ("board", "04/2026", date(2026, 5, 19)), True),
+        (("board", "4/2026", date(2026, 5, 12)), ("board", "4/2027", date(2026, 5, 12)), False),
+        # An extraordinary board meeting has no number: its date tells it apart.
+        (("board", None, date(2026, 6, 8)), ("board", None, date(2026, 6, 8)), True),
+        (("board", None, date(2026, 6, 8)), ("board", None, date(2026, 6, 9)), False),
+        (("spring_general", None, date(2026, 4, 20)), ("spring_general", None, date(2026, 4, 25)), True),
+        (("spring_general", None, date(2026, 4, 20)), ("autumn_general", None, date(2026, 4, 20)), False),
+        (("extraordinary", None, date(2026, 9, 20)), ("extraordinary", None, date(2026, 9, 21)), False),
+    ],
+)
+def test_meeting_key_tells_meetings_apart(a: tuple, b: tuple, same: bool) -> None:
+    assert (meeting_key(*a) == meeting_key(*b)) is same
+
+
+@pytest.mark.parametrize(
+    "meeting",
+    [("other", None, date(2026, 5, 12)), ("spring_general", None, None), ("board", "3-2/2014", None)],
+)
+def test_a_meeting_that_cannot_be_told_apart_has_no_key(meeting: tuple) -> None:
+    assert meeting_key(*meeting) is None
