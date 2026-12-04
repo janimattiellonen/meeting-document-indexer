@@ -28,6 +28,7 @@ machine; no document content ever leaves it.
   - `mi refresh` recomputes all of this for stored documents without the LLM; `mi status` asks for it.
   - **Not done:** reading the elected board from the general meetings' election items, which would be
     more authoritative than attendance; the `person` search filter.
+- **Phase 9 (uploading minutes):** specified in §12, not started.
 
 **Running it locally:**
 
@@ -65,7 +66,7 @@ What this means for the plan:
 - **Board membership** comes from board meeting attendance and roles until general meeting
   minutes are added. The schema already supports general meetings, so adding them later
   needs no migration.
-- **The repository is public.** Real document content must never enter git – see §13.
+- **The repository is public.** Real document content must never enter git – see §14.
 
 ---
 
@@ -90,7 +91,9 @@ What this means for the plan:
 
 - **Local only.** LLM, embeddings and reranker run locally. Ports are bound to `127.0.0.1`.
   No cloud APIs, no telemetry.
-- **Originals are read-only.** The system never writes to the documents directory.
+- **Originals are never changed.** The system never modifies, moves or deletes a file in the documents
+  directory. Uploading (§12) is the one thing that writes there: it adds new files and never
+  overwrites one.
 
 ---
 
@@ -99,7 +102,7 @@ What this means for the plan:
 ```
                        ┌──────────────────────────── macOS host ───────────────────────────┐
                        │                                                                    │
-  documents dir (ro) ──┼──► Indexer CLI (Python) ──┐                                        │
+  documents dir      ──┼──► Indexer CLI (Python) ──┐                                        │
                        │                           │  structured extraction, embeddings    │
                        │                           ├──────────────► Ollama (native, Metal)  │
                        │   FastAPI (Python) ───────┤                 qwen3.8:27b-mlx         │
@@ -173,6 +176,7 @@ meeting-indexer/
 ├── data/                        # GITIGNORED – real content lives only here
 │   ├── documents/               # DOCS_ROOT: the meeting minutes
 │   ├── eval/                    # golden set: hand-checked expected output
+│   ├── uploads/                 # uploads not yet confirmed, one folder per batch (§12)
 │   └── backups/
 └── docs/PLAN.md
 ```
@@ -185,7 +189,7 @@ meeting-indexer/
 |---|---|---|---|
 | `db` | `pgvector/pgvector:pg17` | `127.0.0.1:5434:5432` | Named volume `pgdata`, healthcheck `pg_isready` |
 | `migrate` | `ghcr.io/amacneil/dbmate` | – | Runs `dbmate up`, `depends_on: db (healthy)` |
-| `api` | `backend/Dockerfile` | `127.0.0.1:8000:8000` | Profile `app`; docs dir mounted `:ro` at `/docs` |
+| `api` | `backend/Dockerfile` | `127.0.0.1:8000:8000` | Profile `app`; docs dir mounted at `/docs`, read-write for uploads; `UPLOADS_ROOT` mounted at `/uploads` (§12) |
 | `web` | `frontend/Dockerfile` (static build served by nginx or by FastAPI) | `127.0.0.1:5180:80` | Profile `app` |
 
 - **Development:** only `db` and `migrate` run in Docker. API, indexer and frontend run natively
@@ -196,7 +200,8 @@ meeting-indexer/
   compose, the API reaches the database as host `db`, so the local-host check in `config.py`
   must also accept the compose service name then.
 - Ports 5432 and 5433 are already used by other containers on this machine, hence 5434.
-- `.env`: `POSTGRES_*`, `DATABASE_URL`, `DOCS_ROOT` (default `./data/documents`), `OLLAMA_HOST`,
+- `.env`: `POSTGRES_*`, `DATABASE_URL`, `DOCS_ROOT` (default `./data/documents`), `UPLOADS_ROOT` (default
+  `./data/uploads`, the holding folder of §12), `OLLAMA_HOST`,
   `LLM_MODEL`, `EMBED_MODEL`.
 
 ---
@@ -440,7 +445,7 @@ One document must never hold up a run, and nothing a run skips may go unrecorded
 | GET | `/api/boards` | The years with board meetings |
 | GET | `/api/boards/{year}` | Board members and roles for a year |
 | POST | `/api/ask` | Question → answer with cited topics (Phase 7) |
-| POST | `/api/index` · GET `/api/index/status` | Start indexing from the UI and follow progress (Phase 8) |
+| POST, GET, PATCH, DELETE | `/api/uploads…` | Upload minutes, check them in a preview, file and index them (Phase 9, §12) |
 
 - Built so far: `/api/search` with `q` (1–200 characters), `year_from`/`year_to` (1900–2999),
   `type` and `sort` (`relevance`, `oldest`, `newest`), full-text only; `/api/meetings` without
@@ -460,6 +465,7 @@ One document must never hold up a run, and nothing a run skips may go unrecorded
 | `/kokoukset/:id` | Meeting details, with the PDF shown next to them (iframe `#page=N`) |
 | `/henkilot`, `/henkilot/:id` | People, and each person's roles and attendance over time |
 | `/hallitus/:vuosi` | The board for a given year |
+| `/lisaa`, `/lisaa/:batchId` | Uploading minutes: the upload, the preview and the indexing progress of a batch (Phase 9, §12) |
 | `/kysy` | Q&A: the answer, plus cards linking to the source documents (Phase 7) |
 
 - Data comes through `clientLoader` with the typed `openapi-fetch` client, so there's no extra
@@ -479,7 +485,240 @@ One document must never hold up a run, and nothing a run skips may go unrecorded
 
 ---
 
-## 12. Quality and testing
+## 12. Uploading minutes (Phase 9)
+
+New minutes are added from the web app, instead of by copying files into `data/documents/` and
+running `mi index`. The app reads each file and proposes a title and a place in the folder. It
+shows the proposals next to the PDF for checking, and after confirmation it files the documents and
+indexes them in the background.
+
+**Scope:** PDFs only, one or more per upload. Uploading only adds documents. It doesn't replace or
+update a file, and it doesn't rename existing files or change existing titles.
+
+### Flow
+
+1. **Upload.** "Lisää pöytäkirjoja" (`/lisaa`) takes one or more PDFs. They go to a holding folder,
+   `UPLOADS_ROOT/<batch>/` (default `data/uploads/`), never straight into `DOCS_ROOT`, because `mi index` picks up everything
+   there.
+2. **Detect.** For each file, the server reads the text and proposes the kind, number and date from
+   page 1 (see "Detection" below). Reading runs in the time-limited worker of `limits.py`, 30 s per
+   file. There is no LLM in this step, so it takes about a second per file and the preview is ready
+   right after the upload.
+3. **Preview.** The files are listed with the PDF of the selected one next to them, like the meeting
+   page. You can change the kind, number and date, mark a board meeting as the organizing meeting,
+   or remove a file. Every change goes to the server, which recomputes the title, the path and the
+   warnings. The naming rules exist only in Python.
+4. **Confirm.** "Tallenna ja indeksoi" files every ready document under its path and stores the
+   confirmed values. Duplicates are left out.
+5. **Index in the background.** The API indexes the filed documents one at a time with the normal
+   pipeline (§7). The batch's page (`/lisaa/:batchId`) shows each file's progress. You can leave it
+   and come back.
+
+### Detection
+
+Measured on the 126 indexed documents, using page 1 alone and no LLM:
+
+| | |
+|---|---|
+| The type is stated in the header | 126/126 |
+| A date is found on page 1 | 126/126, the same as the LLM's date in 120 |
+| Board meetings with a number (`4/2026`) | 83/88 |
+| The computed year is the year folder the file was filed under by hand | 119/122 |
+
+So about 1 file in 20 needs a correction, which is what the preview is for.
+
+- **Kind:** `normalize.meeting_type_in` on the header. A board meeting whose header says
+  *ylimääräinen* is an extraordinary board meeting.
+- **Organizing meeting:** the header says *järjestäytymiskokous*, or it is meeting 1 held from
+  September on, before its term starts. The second rule is needed because the organizing meetings of
+  2024–2026 never use the word; only their folder names do. The new board's first meeting is by
+  definition its organizing meeting.
+- **Date:** `normalize.first_date_in_text` on page 1.
+- **Number,** regular board meetings only: `normalize.MEETING_NUMBER` in the header, as `4/2026`.
+  The year in it is the board's term, which must be the date's year or the next one. Without a
+  number, the next free one in the term is proposed and marked as a suggestion. That is the highest
+  number taken in the term plus one. A number is taken when it is in `meetings`, in
+  `confirmed_meetings` (a filed file that is still `pending` has no row in `meetings` yet) or on a
+  file earlier in the batch. The term of a file without a number is the year of its date. A file marked
+  organizing gets `1/<term>`, where the term is the year after the date's from September on (as in the
+  rule above) and the date's year otherwise.
+- **Only meeting 1 can be the organizing meeting.** The mark is valid for a board meeting numbered
+  `1/<term>`, and any other number with it is an error that blocks the confirmation. Marking a file
+  organizing doesn't change a number already there; it only fills in `1/<term>` when the number is
+  empty.
+- **No text layer** (a scan): nothing is detected, and you fill in the fields. The document is filed
+  and recorded as `no_text`, as today. Its confirmed values are stored for when OCR exists.
+- **A file can be saved** once it has a kind and a date, and a regular board meeting also needs a
+  number. Files still missing a field block the confirmation until they are fixed or removed.
+  Skipped files don't block it.
+
+### Titles and paths
+
+New documents follow one convention. Existing titles and file names stay as they are.
+
+| Kind | Title | Path under `DOCS_ROOT` |
+|---|---|---|
+| Board meeting | Hallituksen kokous 4/2026 | `2026/4-2026/4_2026 Pöytäkirja.pdf` |
+| Board meeting, organizing | Hallituksen kokous 1/2026 | `2026/1-2026 (järjestäytymiskokous)/1_2026 Järjestäytymiskokous pöytäkirja.pdf` |
+| Extraordinary board meeting | Ylimääräinen hallituksen kokous | `2026/Ylimääräinen hallituksen kokous 15.3.2026/Pöytäkirja.pdf` |
+| Spring general meeting | Yhdistyksen kevätkokous 2026 | `2026/Kevätkokous 2026/Kevätkokouksen 2026 pöytäkirja.pdf` |
+| Autumn general meeting | Yhdistyksen syyskokous 2026 | `2026/Syyskokous 2026/Syyskokouksen 2026 pöytäkirja.pdf` |
+| Extraordinary general meeting | Ylimääräinen yhdistyksen kokous | `2026/Ylimääräinen yhdistyksen kokous 20.9.2026/Pöytäkirja.pdf` |
+
+- **The year** is the board's term for numbered board meetings (`1/2026` can be held in December
+  2025), and the year of the date for the rest.
+- **Extraordinary meetings have no number.** The date in the folder name keeps them apart, written
+  `d.m.yyyy` without leading zeros.
+- **Stored types:** both board kinds are stored as `board`, so the board pages count them. The others
+  are `spring_general`, `autumn_general` and `extraordinary`. Kind `other` can't be uploaded.
+- **The title isn't typed;** it follows from the kind, number and date. The code builds it rather
+  than the LLM, whose titles don't follow the convention for general meetings: it calls the spring
+  meeting "Kevätkokouksen pöytäkirja" every year since 2019.
+- **Paths are built only from these fields,** never from the uploaded file name. That name is kept
+  for display only.
+
+### Duplicates are skipped with a warning
+
+A file is left out, with a warning in the preview, when:
+
+- **the same file has been uploaded or indexed before:** its sha256 is in `documents`, or in
+  `confirmed_meetings`, or appears earlier in the batch. `confirmed_meetings` catches a file filed
+  by an earlier upload that is still waiting to be indexed, since a pending document has no hash in
+  `documents` yet;
+- **the same meeting is already indexed.** That means a board meeting with the same number, a spring
+  or autumn meeting of the same year, or an extraordinary meeting of the same kind on the same date.
+  An extraordinary board meeting is stored as type `board` with no number, so it matches on type
+  `board`, no number and the same date. The meeting can be in `meetings` or only in
+  `confirmed_meetings`, when it was filed by an earlier upload and is still `pending`. This is the
+  same idea as `db.SAME_MINUTES` (type, date, number), with one intended difference: a spring or
+  autumn meeting is matched by year, not date, because the association holds each once a year and a
+  misread date shouldn't let a second copy through.
+  The warning links to that meeting. Different exports of the same minutes have different bytes
+  (3 of the 4 loose 2026 files at the top of `data/documents/`), so the hash alone doesn't catch
+  them;
+- another file in the batch resolves to the same meeting;
+- a file already exists at the target path.
+
+The checks run with the upload itself, so the warnings are there when the preview opens. They run
+again on every change, so correcting a misread number can clear a warning, and once more at
+confirmation.
+
+A file that is also in another batch still in preview gets a warning with a link to that batch, but
+isn't skipped. Whichever batch is confirmed first files it, and the other skips it at confirmation.
+
+### Confirmed values win
+
+The values confirmed in the preview go into `confirmed_meetings`, keyed by the file's sha256 so they
+follow the content even if the file is later moved. They replace what the pipeline would compute:
+
+- **Indexing** (`indexer.store`) uses the confirmed title, type, number, term year and date instead of
+  the LLM's and `classify_meeting`'s. If the LLM read a different date, that is logged as a warning.
+- **`mi refresh`, `mi reindex` and an `EXTRACTOR_VERSION` bump** keep them.
+
+### Filing
+
+- **Existing files are never overwritten, moved or deleted.** Each file is written with an exclusive
+  create. If the target already exists, that file is skipped with a warning; it never replaces the
+  existing one.
+- **Before anything is filed,** the confirmation checks that Ollama responds and Voikko is installed,
+  and refuses with a message if not.
+- **Each filed document is registered as `pending`,** so `mi status` lists it until it is indexed.
+- **Staged files are deleted** once filed.
+
+### Background indexing
+
+- **One worker thread in the API** processes confirmed batches one at a time. It uses
+  `indexer.index_paths`, with the per-document time limit and the failure rules of §7, and writes a
+  run log to `data/logs/` like `mi index`.
+- **Only one indexing run at a time on the machine.** The worker, `mi index` and `mi reindex` all
+  take a Postgres advisory lock. A batch waits while the CLI holds it, and its page says so.
+  `mi index` refuses to start while the web app holds it. Without the lock, two runs could process
+  the same file and load the model twice.
+- **If `mi serve` stops mid-run,** the files are already filed and registered as `pending`. The batch
+  page shows them as interrupted, and `mi index` finishes them. Runs aren't resumed automatically.
+  A confirmed batch counts as interrupted when it still has pending documents that the worker is
+  neither running nor has queued.
+
+### Batch page
+
+`/lisaa/:batchId` shows each file with its title, path and status: waiting, indexing (with the
+elapsed time), indexed (with a link to the meeting), failed or timed out (with the error), or skipped
+(with the reason). It also shows the estimated time left, at about 90 s per document. It polls the
+API every 5 s while indexing.
+
+`/lisaa` lists recent batches, so an earlier one can be opened again. An unconfirmed batch can be
+discarded ("Hylkää"). Unconfirmed batches older than 7 days are deleted when the API starts.
+
+### API
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/api/uploads` | Upload PDFs (multipart). Returns the batch with the proposals |
+| GET | `/api/uploads` | Recent batches |
+| GET | `/api/uploads/{batch}` | The files with their fields, titles, paths and warnings; after confirmation, the indexing status |
+| GET | `/api/uploads/{batch}/files/{file}/pdf` | The staged PDF, for the preview |
+| PATCH | `/api/uploads/{batch}/files/{file}` | Change the kind, number, organizing mark or date. Returns the recomputed file |
+| DELETE | `/api/uploads/{batch}/files/{file}` | Remove a file from the batch |
+| POST | `/api/uploads/{batch}/confirm` | File the ready documents and queue them for indexing |
+| DELETE | `/api/uploads/{batch}` | Discard an unconfirmed batch |
+
+- **An upload must start with `%PDF-`** and be at most 50 MB. FastAPI needs the `python-multipart`
+  package to accept uploads.
+- **Requests that change something need a custom header** (`X-Meeting-Indexer: 1`), which the app
+  always sends. Without it, any web page open in the same browser could post to `127.0.0.1:8000`.
+  With it, the browser has to ask the API's permission first, and the API never gives it. The app is
+  local and has no login, and this is its only protection.
+
+### Data model
+
+```sql
+upload_batches (
+  id             uuid primary key,          -- also the name of the holding folder
+  created_at     timestamptz not null,
+  confirmed_at   timestamptz                -- null while in preview
+)
+
+upload_files (                              -- removing a file from a batch deletes its row
+  id             bigserial primary key,
+  batch_id       uuid references upload_batches on delete cascade,
+  original_name  text not null,             -- for display only, never part of a path
+  sha256         text not null,
+  page_count     int,
+  kind           text,                      -- board | board_extraordinary | spring_general | autumn_general | extraordinary
+  organizing     boolean not null default false,
+  meeting_number text,                      -- "4/2026", regular board meetings only
+  meeting_date   date,
+  detected       jsonb not null,            -- what detection found, to mark fields as detected or suggested
+  rel_path       text,                      -- set when filed
+  skipped        text                       -- the reason, when the file is left out
+)
+
+confirmed_meetings (
+  sha256         text primary key,
+  title          text not null,
+  meeting_type   text not null,
+  meeting_number text,                      -- "4/2026", as in meetings
+  term_year      int not null,
+  meeting_date   date not null,
+  confirmed_at   timestamptz not null
+)
+```
+
+### Order of work
+
+Each step is usable on its own:
+
+1. Detection and the naming rules, as pure functions, with tests for every kind.
+2. Upload and preview: the tables, the API and the `/lisaa` pages. Nothing is written to `DOCS_ROOT`
+   yet.
+3. Confirmation: filing, and `confirmed_meetings` used by indexing and `mi refresh`. Afterwards the
+   page says to run `mi index`.
+4. Background indexing, the lock and the batch page's progress.
+5. Deleting old unconfirmed batches.
+
+---
+
+## 13. Quality and testing
 
 - **Golden set:** hand-check the output for 8–10 representative documents (spread across
   2006–2026, both `.pdf` and `.doc`). The golden files contain real names and content, so they
@@ -498,13 +737,14 @@ One document must never hold up a run, and nothing a run skips may go unrecorded
 
 ---
 
-## 13. Privacy and security checklist
+## 14. Privacy and security checklist
 
 - Every published port uses the `127.0.0.1:` prefix, including Postgres, the API and the web app.
 - `OLLAMA_HOST` must point to localhost. The config refuses to start if it doesn't.
 - `HF_HUB_OFFLINE=1` is set after the reranker model has been downloaded once.
-- The documents directory is mounted `:ro`. The file endpoint rejects paths outside `DOCS_ROOT`
-  (resolves symlinks, blocks `..`).
+- The documents directory is mounted `:ro`, except for the API, which adds uploaded files to it (§12).
+  The file endpoints reject paths outside `DOCS_ROOT` and `UPLOADS_ROOT` (resolves
+  symlinks, blocks `..`).
 - **The GitHub repository is public**, so nothing derived from real documents may be committed.
   `.gitignore` covers `data/`, all document file types, `.env`, database dumps and
   `index.html`/`scrap.txt` (earlier experiments containing real content). Test fixtures under
@@ -521,7 +761,7 @@ One document must never hold up a run, and nothing a run skips may go unrecorded
 
 ---
 
-## 14. Phases
+## 15. Phases
 
 Each phase ends with something usable and a clear check that it works.
 
@@ -535,11 +775,12 @@ Each phase ends with something usable and a clear check that it works.
 | 5 | Semantic search | Embeddings (step 7), hybrid RRF, reranker | Relevance regression queries pass, including synonym / compound cases |
 | 6 | People and boards | Alias matching, `mi people merge`, person and board pages | "Who was on the board in year X" is correct for a couple of checked years |
 | 7 | Q&A | `/api/ask` with citations, `/kysy` page | Answers cite real sources; says "not found" when appropriate |
-| 8 | Hardening | OCR (`ocrmypdf`), indexing from the UI, `app` compose profile, backups | Scanned PDFs are searchable; `docker compose --profile app up` runs the full system |
+| 8 | Hardening | OCR (`ocrmypdf`), `app` compose profile, backups | Scanned PDFs are searchable; `docker compose --profile app up` runs the full system |
+| 9 | Uploading minutes | Upload from the web app with a preview, filing under the naming convention, background indexing with a progress page (§12) | New minutes uploaded in the app are filed under the convention, show the titles and dates confirmed in the preview, and keep them after `mi reindex` and `mi refresh`; a duplicate is skipped with a warning and nothing existing is overwritten |
 
 ---
 
-## 15. Risks and open questions
+## 16. Risks and open questions
 
 **Risks**
 
@@ -558,10 +799,10 @@ Each phase ends with something usable and a clear check that it works.
 - **Legacy `.doc` from the mid-2000s.** `textutil` may lose structure or fail on some files.
   *Fallback:* LibreOffice headless (`soffice --convert-to txt`), which runs locally too.
 - **Accidental leak through the public repository.** *Mitigation:* `.gitignore`, the
-  pre-commit guard, synthetic-only fixtures (§13).
+  pre-commit guard, synthetic-only fixtures (§14).
 
 **Open questions**
 
 1. Should the UI be Finnish only?
 2. Should the GitHub repository stay public? A private repository removes the leak risk
-   entirely. The safeguards in §13 apply either way.
+   entirely. The safeguards in §14 apply either way.
