@@ -120,12 +120,12 @@ function Details(props: DetailsProps) {
   );
 }
 
-/** Names as the minutes write them, each linking to the person. */
 type AttendeesProps = {
   attendees: AttendeeView[];
   withRoles?: boolean;
 };
 
+/** Names as the minutes write them, each linking to the person. */
 function Attendees(props: AttendeesProps) {
   if (props.attendees.length === 0) {
     return <>–</>;
