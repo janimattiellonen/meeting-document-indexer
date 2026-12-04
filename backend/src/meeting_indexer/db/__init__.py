@@ -10,7 +10,7 @@ from psycopg.types.json import Jsonb
 
 from meeting_indexer.config import get_settings
 from meeting_indexer.llm import MeetingType
-from meeting_indexer.normalize import MeetingKind
+from meeting_indexer.normalize import OPENING_PAGES, MeetingKind
 
 # The values of documents.status (its CHECK constraint lists the same ones).
 DocumentStatus = Literal["pending", "indexed", "no_text", "failed", "timed_out"]
@@ -315,24 +315,51 @@ def relemmatize(
 
 
 @dataclass
+class ConfirmedMeeting:
+    """The values confirmed when a file was uploaded. They replace what indexing would compute."""
+
+    title: str
+    meeting_type: MeetingType
+    meeting_number: str | None
+    term_year: int
+    meeting_date: date
+
+
+def confirmed_meeting(conn: psycopg.Connection, sha256: str) -> ConfirmedMeeting | None:
+    row = conn.execute(
+        """
+        SELECT title, meeting_type, meeting_number, term_year, meeting_date FROM confirmed_meetings
+        WHERE sha256 = %s
+        """,
+        (sha256,),
+    ).fetchone()
+    return ConfirmedMeeting(*row) if row else None
+
+
+@dataclass
 class StoredMeeting:
     """What classify_meeting needs, for re-deriving it from stored text."""
 
     id: int
     title: str
-    first_page: str
+    opening_pages: list[str]  # the first pages, where normalize.minutes_start looks for the minutes
     meeting_date: date | None
     model_type: MeetingType  # as the model gave it
 
 
 def stored_meetings(conn: psycopg.Connection) -> list[StoredMeeting]:
+    """Every meeting whose type comes from its text: not the ones confirmed at upload, whose values stay."""
     rows = conn.execute(
         """
-        SELECT m.id, m.title, coalesce(p.text, ''), m.meeting_date,
-               coalesce(m.raw_extraction -> 'llm' ->> 'meeting_type', m.meeting_type)
-        FROM meetings m LEFT JOIN document_pages p ON p.document_id = m.document_id AND p.page_no = 1
+        SELECT m.id, m.title,
+               array(SELECT p.text FROM document_pages p
+                     WHERE p.document_id = m.document_id AND p.page_no <= %s ORDER BY p.page_no),
+               m.meeting_date, coalesce(m.raw_extraction -> 'llm' ->> 'meeting_type', m.meeting_type)
+        FROM meetings m JOIN documents d ON d.id = m.document_id
+        WHERE NOT EXISTS (SELECT FROM confirmed_meetings c WHERE c.sha256 = d.sha256)
         ORDER BY m.id
-        """
+        """,
+        (OPENING_PAGES,),
     ).fetchall()
     return [StoredMeeting(*row) for row in rows]
 

@@ -15,7 +15,7 @@ from meeting_indexer import boards, db, evaluation, people
 from meeting_indexer.config import REPO_ROOT, get_settings
 from meeting_indexer.extract import SUPPORTED_SUFFIXES, discover, normalize_path, relative_path, sha256
 from meeting_indexer.indexer import Result, ResultStatus, RunStopped, TimeLimitedAnalyzer, index_paths
-from meeting_indexer.normalize import classify_meeting
+from meeting_indexer.normalize import classify_meeting, minutes_page
 from meeting_indexer.search import lemmas
 
 app = typer.Typer(help="Index and search meeting minutes. Everything runs locally.", no_args_is_help=True)
@@ -482,13 +482,14 @@ def refresh() -> None:
     """Recompute what is derived from the stored text, without the LLM: meeting types, numbers and term
     years, name match keys, merges of the same name spelled differently, and the name shown for each person.
 
-    Needed once after upgrading, and after a change to normalize.classify_meeting or people.name_key.
+    Needed once after upgrading, and after a change to normalize.classify_meeting or people.name_key. Minutes
+    uploaded from the web app keep the type, number and term year confirmed there.
     """
     require_voikko()
     with db.connect() as conn:
         changed = Counter()
         for m in db.stored_meetings(conn):
-            kind = classify_meeting(m.title, m.first_page, m.meeting_date, m.model_type)
+            kind = classify_meeting(m.title, minutes_page(m.opening_pages), m.meeting_date, m.model_type)
             if db.set_classification(conn, m.id, kind):
                 changed[kind.meeting_type] += 1
         merged = people.dedupe(conn)

@@ -314,7 +314,8 @@ more authoritative than attendance.
 3. **Extract text per page.** Pages are kept separate so topics can be linked to a page. If
    there's no text layer, set `status = no_text` (OCR comes in Phase 8).
 4. **LLM extraction** with the Pydantic schema as `format`. Page markers (`[sivu 2]`) are
-   included in the prompt text. The context window grows with the document (8k–64k tokens).
+   included in the prompt text. The model reads from where the minutes start (§12 "Detection"), so
+   the signers on an e-signing cover page aren't taken for attendees. Every page is still stored. The context window grows with the document (8k–64k tokens).
    A longer document fails with a clear error instead of being cut off silently; splitting it
    into sections is only worth building if that ever happens.
    - **Output is capped at 8,192 tokens, with a 15-minute timeout.** In Phase 2 the model once
@@ -323,8 +324,9 @@ more authoritative than attendance.
    - **The model is asked for as little structure as possible.** A separate item-number field is
      what triggered the endless filler. The model copies titles as written ("5. Otsikko"), and
      code splits off the number and strips the association letterhead from the meeting title.
-5. **Validate and repair.** Parse the date, and fall back to the first date on the first page when
-   the model gives none or something implausible. Check that topic titles actually appear in the
+5. **Validate and repair.** Parse the date, and fall back to the first date on the page where the
+   minutes start when the model gives none or something implausible. Minutes uploaded from the web
+   app use the values confirmed there instead (§12 "Confirmed values win"). Check that topic titles actually appear in the
    text (fuzzy match), and assign `page_no` by that match instead of trusting the model.
 6. **People.** Match each name to `person_aliases`: exactly first (ignoring case), then by name key
    (word order, case, punctuation, hyphens and nicknames ignored), then with trigram similarity
@@ -516,8 +518,9 @@ update a file, and it doesn't rename existing files or change existing titles.
      from the file, "ehdotus" for a proposed number.
    - **Each file is marked Valmis, Ohitetaan or Korjattavaa.** Ohitetaan wins over Korjattavaa,
      because a skipped file is left out whatever its fields say.
-4. **Confirm.** "Tallenna ja indeksoi" files every ready document under its path and stores the
-   confirmed values. Duplicates are left out.
+4. **Confirm.** "Tallenna" files every ready document under its path and stores the confirmed
+   values. Duplicates are left out. Until background indexing exists, the page then says to run
+   `mi index`; with it, the button becomes "Tallenna ja indeksoi".
 5. **Index in the background.** The API indexes the filed documents one at a time with the normal
    pipeline (§7). The batch's page (`/lisaa/:batchId`) shows each file's progress. You can leave it
    and come back.
@@ -539,6 +542,8 @@ So about 1 file in 20 needs a correction, which is what the preview is for.
   a meeting, or page 1 if none does. E-signed minutes start with the signing service's cover page,
   which lists the signers and their signing times and has the document's title below them, outside the
   header. Every indexed document names its meeting in page 1's header, so for them it is page 1.
+  `mi index` and `mi refresh` read the type, number and date from the same page, and the model
+  reads the minutes from it on (§7).
 - **Kind:** `normalize.meeting_type_in` on the header. A board meeting whose header says
   *ylimääräinen* is an extraordinary board meeting.
 - **Organizing meeting:** the header says *järjestäytymiskokous*, or it is meeting 1 held from
@@ -628,20 +633,30 @@ follow the content even if the file is later moved. They replace what the pipeli
 
 - **Indexing** (`indexer.store`) uses the confirmed title, type, number, term year and date instead of
   the LLM's and `classify_meeting`'s. If the LLM read a different date, that is logged as a warning.
-- **`mi refresh`, `mi reindex` and an `EXTRACTOR_VERSION` bump** keep them.
+- **`mi reindex` and an `EXTRACTOR_VERSION` bump** keep them, because they index through the same
+  code. **`mi refresh`** leaves confirmed meetings out when it reclassifies meetings from their text.
 
 ### Filing
 
+- **The checks run once more first,** so a file indexed, or filed by another batch, since the preview
+  loaded is left out. A file that isn't left out but still needs fixing refuses the whole confirmation.
+- **One confirmation at a time.** A Postgres advisory lock serializes them, so two batches with the
+  same file or meeting can't both file it: the second sees the first's `confirmed_meetings` and skips.
 - **Existing files are never overwritten, moved or deleted.** Each file is written with an exclusive
   create. If the target already exists, that file is skipped with a warning; it never replaces the
   existing one.
-- **Before anything is filed,** the confirmation checks that Ollama responds and Voikko is installed,
-  and refuses with a message if not.
+- **All or nothing.** The files are copied inside the transaction that records them. If anything
+  fails, the files already copied are deleted, so `mi index` never finds a file without its
+  confirmed values.
 - **Each filed document is registered as `pending`,** so `mi status` lists it until it is indexed.
-- **Staged files are deleted** once filed.
+- **Staged files are deleted** once the batch is confirmed, those left out included.
+- **Ollama and Voikko aren't checked.** Copying files needs neither. The check belongs to background
+  indexing, before the worker starts a batch.
 
 ### Background indexing
 
+- **Before starting a batch,** the worker checks that Ollama responds and Voikko is installed, and the
+  batch page says so if not.
 - **One worker thread in the API** processes confirmed batches one at a time. It uses
   `indexer.index_paths`, with the per-document time limit and the failure rules of §7, and writes a
   run log to `data/logs/` like `mi index`.
@@ -656,7 +671,11 @@ follow the content even if the file is later moved. They replace what the pipeli
 
 ### Batch page
 
-`/lisaa/:batchId` shows each file with its title, path and status: waiting, indexing (with the
+Once confirmed, `/lisaa/:batchId` shows each file as saved, with its path and the filed PDF, or as
+left out, with the warnings that left it out, as they were at confirmation. The fields can't be
+changed any more.
+
+With background indexing, it shows each file with its title, path and status: waiting, indexing (with the
 elapsed time), indexed (with a link to the meeting), failed or timed out (with the error), or skipped
 (with the reason). It also shows the estimated time left, at about 90 s per document. It polls the
 API every 5 s while indexing.
@@ -672,10 +691,10 @@ older than 7 days are deleted when the API starts.
 | POST | `/api/uploads` | Upload PDFs (multipart). Returns the batch with the proposals |
 | GET | `/api/uploads` | Recent batches |
 | GET | `/api/uploads/{batch}` | The files with their fields, titles, paths and warnings; after confirmation, the indexing status |
-| GET | `/api/uploads/{batch}/files/{file}/pdf` | The staged PDF, for the preview |
+| GET | `/api/uploads/{batch}/files/{file}/pdf` | The staged PDF in preview, the filed one once confirmed |
 | PATCH | `/api/uploads/{batch}/files/{file}` | Change the kind, number, organizing mark or date. Returns the recomputed file |
 | DELETE | `/api/uploads/{batch}/files/{file}` | Remove a file from the batch |
-| POST | `/api/uploads/{batch}/confirm` | File the ready documents and queue them for indexing |
+| POST | `/api/uploads/{batch}/confirm` | File the ready documents and register them as pending; with background indexing, queue them |
 | DELETE | `/api/uploads/{batch}` | Discard an unconfirmed batch |
 
 - **An upload must start with `%PDF-`** and be at most 50 MB. FastAPI needs the `python-multipart`
@@ -684,6 +703,8 @@ older than 7 days are deleted when the API starts.
   it. Sending `number` marks it as typed in, so it stops following the date as a suggestion. No field
   of `FileChanges` has a default in the schema: a default makes the generated TypeScript type require
   the field, and resending a value the app read earlier can undo a change it made a moment ago.
+- **The confirmation answers 409** if the batch has already been confirmed, and **422** with the ids
+  of the files that need fixing; nothing is filed then.
 - **Requests that change something need a custom header** (`X-Meeting-Indexer: 1`), which the app
   always sends. Without it, any web page open in the same browser could post to `127.0.0.1:8000`.
   With it, the browser has to ask the API's permission first, and the API never gives it. The app is
@@ -710,8 +731,8 @@ upload_files (                              -- removing a file from a batch dele
   number_suggested boolean not null default false,  -- the number is the proposed next one, not read or typed
   meeting_date   date,
   detected       jsonb not null,            -- what detection found, to mark fields as detected or suggested
-  rel_path       text,                      -- set when filed
-  skipped        text                       -- the reason, when the file is left out
+  rel_path       text,                      -- where it was filed, set at confirmation
+  skipped        jsonb                      -- the warnings that left it out, at confirmation
 )
 
 confirmed_meetings (
@@ -733,7 +754,7 @@ Each step is usable on its own:
 2. Upload and preview: the tables, the API and the `/lisaa` pages. Nothing is written to `DOCS_ROOT`
    yet. Until step 3, the batch page says that saving and indexing aren't available yet. ✅
 3. Confirmation: filing, and `confirmed_meetings` used by indexing and `mi refresh`. Afterwards the
-   page says to run `mi index`.
+   page says to run `mi index`. ✅
 4. Background indexing, the lock and the batch page's progress.
 5. Deleting old unconfirmed batches.
 

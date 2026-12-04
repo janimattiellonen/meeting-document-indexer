@@ -207,7 +207,8 @@ export interface paths {
         };
         /**
          * Upload Batch
-         * @description The batch's files with their fields, titles, paths, problems and warnings.
+         * @description The batch's files with their fields, titles, paths, problems and warnings. Once confirmed, where each
+         *     file was filed, or the warnings that left it out.
          */
         get: operations["upload_batch_api_uploads__batch_id__get"];
         put?: never;
@@ -230,10 +231,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Staged Pdf
-         * @description The uploaded PDF, for the preview, while it's in the holding folder.
+         * Upload Pdf
+         * @description The uploaded PDF: the staged copy in preview, the filed one once confirmed. 404 for a file left out.
          */
-        get: operations["staged_pdf_api_uploads__batch_id__files__file_id__pdf_get"];
+        get: operations["upload_pdf_api_uploads__batch_id__files__file_id__pdf_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -261,6 +262,29 @@ export interface paths {
          * @description Change a file's fields. Returns it with its title, path, problems and warnings recomputed.
          */
         patch: operations["change_upload_file_api_uploads__batch_id__files__file_id__patch"];
+        trace?: never;
+    };
+    "/api/uploads/{batch_id}/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Confirm Upload Batch
+         * @description File the ready documents under DOCS_ROOT and store their confirmed values. Duplicates are left out.
+         *
+         *     The filed documents are registered as pending, for `mi index`. 409 if the batch has been confirmed, and
+         *     422 while a file that isn't left out needs fixing; nothing is filed then.
+         */
+        post: operations["confirm_upload_batch_api_uploads__batch_id__confirm_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
 }
@@ -1027,7 +1051,7 @@ export interface operations {
             };
         };
     };
-    staged_pdf_api_uploads__batch_id__files__file_id__pdf_get: {
+    upload_pdf_api_uploads__batch_id__files__file_id__pdf_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -1110,6 +1134,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BatchFile"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    confirm_upload_batch_api_uploads__batch_id__confirm_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                batch_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Batch"];
                 };
             };
             /** @description Validation Error */

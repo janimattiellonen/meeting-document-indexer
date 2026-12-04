@@ -19,6 +19,7 @@ from meeting_indexer.extract import extract_pages, has_text, relative_path, sha2
 from meeting_indexer.limits import TimeLimitExceeded, run_with_time_limit
 from meeting_indexer.llm import EXTRACTOR_VERSION, Extractor, Meeting
 from meeting_indexer.normalize import (
+    MeetingKind,
     Warnings,
     chunk_pages,
     classify_meeting,
@@ -26,6 +27,9 @@ from meeting_indexer.normalize import (
     clean_role,
     clean_title,
     meeting_date,
+    minutes_page,
+    minutes_start,
+    parse_iso_date,
     parse_time,
     split_item_number,
     topic_pages,
@@ -42,11 +46,15 @@ class Analysis:
 
 
 def analyze_document(path: Path, ollama_host: str, model: str) -> Analysis:
-    """Text extraction and LLM extraction for one document. Runs in the worker process."""
+    """Text extraction and LLM extraction for one document. Runs in the worker process.
+
+    The model reads from where the minutes start, so the signers on an e-signing cover page aren't taken
+    for attendees. Every page is kept, so page numbers stay those of the file.
+    """
     pages = extract_pages(path)
     if not has_text(pages):
         return Analysis(pages, None)
-    return Analysis(pages, Extractor(ollama_host, model)(pages))
+    return Analysis(pages, Extractor(ollama_host, model)(pages[minutes_start(pages) :]))
 
 
 AnalyzeFn = Callable[[Path], Analysis]
@@ -194,6 +202,8 @@ def store(
     seconds: float,
     today: date,
 ) -> None:
+    """Write the document and its meeting. The title, type, number, term year and date confirmed when the file
+    was uploaded replace the model's and those read from the text."""
     pages, meeting = analysis.pages, analysis.meeting
     assert meeting is not None
     document_id = db.save_document(
@@ -207,16 +217,25 @@ def store(
         extractor_version=EXTRACTOR_VERSION,
         llm_model=model,
     )
-    title = clean_title(meeting.title)
-    day = meeting_date(meeting.date, pages[0], warnings, today)
-    kind = classify_meeting(title, pages[0], day, meeting.meeting_type)
-    if kind.meeting_type != meeting.meeting_type:
-        log.info(
-            "%s: meeting type %s from the text, not %s from the model",
-            rel_path,
-            kind.meeting_type,
-            meeting.meeting_type,
-        )
+    if start := minutes_start(pages):
+        warnings.add(f"the minutes start on page {start + 1}; the pages before it were read as a cover page")
+    confirmed = db.confirmed_meeting(conn, digest)
+    if confirmed:
+        title, day = confirmed.title, confirmed.meeting_date
+        kind = MeetingKind(confirmed.meeting_type, confirmed.meeting_number, confirmed.term_year)
+        if parse_iso_date(meeting.date) != day:
+            warnings.add(f"the model read the date as {meeting.date!r}; confirmed at upload: {day}")
+    else:
+        title = clean_title(meeting.title)
+        day = meeting_date(meeting.date, minutes_page(pages), warnings, today)
+        kind = classify_meeting(title, minutes_page(pages), day, meeting.meeting_type)
+        if kind.meeting_type != meeting.meeting_type:
+            log.info(
+                "%s: meeting type %s from the text, not %s from the model",
+                rel_path,
+                kind.meeting_type,
+                meeting.meeting_type,
+            )
     fields = {
         "title": title,
         "meeting_type": kind.meeting_type,

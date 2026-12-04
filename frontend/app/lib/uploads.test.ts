@@ -5,12 +5,14 @@ import type { BatchFile, UploadWarning } from "~/api/client";
 import {
   changeErrorMessage,
   chosenFiles,
+  confirmErrorMessage,
   fieldHint,
   fileCount,
   fileStatus,
   isBatchId,
   pageCount,
   parseFileChanges,
+  saveBlocker,
   statusSummary,
   uploadErrorMessage,
   warningMessage,
@@ -49,21 +51,26 @@ function formData(entries: Record<string, string>): FormData {
 
 describe("fileStatus", () => {
   it("is ready when the file can be saved", () => {
-    expect(fileStatus(batchFile())).toBe("ready");
+    expect(fileStatus(batchFile(), false)).toBe("ready");
   });
 
   it("needs fixing when a field is missing", () => {
-    expect(fileStatus(batchFile({ problems: ["date_missing"], ready: false }))).toBe("fix");
+    expect(fileStatus(batchFile({ problems: ["date_missing"], ready: false }), false)).toBe("fix");
   });
 
   it("is skipped when a warning leaves the file out, even with a missing field", () => {
     const skipped = batchFile({ problems: ["date_missing"], warnings: [warning({})], ready: false });
-    expect(fileStatus(skipped)).toBe("skipped");
+    expect(fileStatus(skipped, false)).toBe("skipped");
   });
 
   it("stays ready when the warning doesn't leave the file out", () => {
     const elsewhere = warning({ code: "in_other_batch", skips: false, batch_id: "b" });
-    expect(fileStatus(batchFile({ warnings: [elsewhere] }))).toBe("ready");
+    expect(fileStatus(batchFile({ warnings: [elsewhere] }), false)).toBe("ready");
+  });
+
+  it("tells a saved file from one left out once the batch is saved", () => {
+    expect(fileStatus(batchFile(), true)).toBe("saved");
+    expect(fileStatus(batchFile({ warnings: [warning({})], ready: false }), true)).toBe("not_saved");
   });
 });
 
@@ -74,8 +81,26 @@ describe("statusSummary", () => {
       batchFile({ id: 2 }),
       batchFile({ id: 3, problems: ["kind_missing"], ready: false }),
     ];
-    expect(statusSummary(files)).toBe("valmiina 2 · korjattavaa 1");
-    expect(statusSummary([])).toBe("");
+    expect(statusSummary(files, false)).toBe("valmiina 2 · korjattavaa 1");
+    expect(statusSummary(files, true)).toBe("tallennettu 2 · ohitettu 1");
+    expect(statusSummary([], false)).toBe("");
+  });
+});
+
+describe("saveBlocker", () => {
+  it("allows saving when no file needs fixing and one is ready", () => {
+    expect(
+      saveBlocker([batchFile(), batchFile({ id: 2, warnings: [warning({})], ready: false })]),
+    ).toBeNull();
+  });
+
+  it("explains why the batch can't be saved yet", () => {
+    expect(saveBlocker([batchFile(), batchFile({ id: 2, problems: ["kind_missing"], ready: false })])).toBe(
+      "Korjaa tai poista korjattavat tiedostot ennen tallentamista.",
+    );
+    expect(saveBlocker([batchFile({ warnings: [warning({})], ready: false })])).toBe(
+      "Lisäyksessä ei ole tallennettavia tiedostoja.",
+    );
   });
 });
 
@@ -178,8 +203,17 @@ describe("uploadErrorMessage", () => {
   });
 });
 
+describe("confirmErrorMessage", () => {
+  it("explains a file that needs fixing", () => {
+    expect(confirmErrorMessage(422)).toBe(
+      "Kaikkia tiedostoja ei voi vielä tallentaa. Korjaa tai poista korjattavat tiedostot.",
+    );
+    expect(confirmErrorMessage(500)).toBe("Tallennus ei onnistunut (virhe 500).");
+  });
+});
+
 describe("changeErrorMessage", () => {
   it("explains a confirmed batch", () => {
-    expect(changeErrorMessage(409)).toBe("Lisäys on jo vahvistettu, joten sitä ei voi enää muuttaa.");
+    expect(changeErrorMessage(409)).toBe("Lisäys on jo tallennettu, joten sitä ei voi enää muuttaa.");
   });
 });

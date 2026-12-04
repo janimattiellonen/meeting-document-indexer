@@ -1,7 +1,7 @@
 """Uploading minutes: what a new file is (detection) and where it goes (naming). See docs/PLAN.md §12.
 
-Detection reads the first page only, without the LLM, so the preview is ready right after the upload. On
-the documents indexed so far it needs a correction in about 1 file in 20, which the preview is for.
+Detection reads one page, where the minutes start, without the LLM, so the preview is ready right after the
+upload. On the documents indexed so far it needs a correction in about 1 file in 20, which the preview is for.
 """
 
 import re
@@ -18,7 +18,6 @@ from meeting_indexer.normalize import (
     classify_meeting,
     first_date_in_text,
     header_text,
-    meeting_type_in,
     plausible,
 )
 
@@ -39,8 +38,6 @@ Problem = Literal[
 
 # "4/2026", also typed as "04/2026", "4-2026" or "4_2026". Not "3-2/2014": new numbers have no sub-numbers.
 NUMBER = re.compile(r"^\s*(\d{1,2})\s*[/_-]\s*(\d{4})\s*$")
-# How many pages are looked at for where the minutes start. A signing service's cover page takes one.
-OPENING_PAGES = 3
 
 
 @dataclass(frozen=True)
@@ -71,19 +68,6 @@ def parse_number(text: str) -> tuple[int, int] | None:
         return None
     number, year = int(match.group(1)), int(match.group(2))
     return (number, year) if number > 0 else None
-
-
-def minutes_start(pages: list[str]) -> str:
-    """The first page whose header names a meeting, which is where the minutes start; page 1 if none does.
-
-    E-signed minutes start with the signing service's cover page: the signers, how and when they signed, and
-    the document's title well below its header. Every minutes indexed so far names its meeting in page 1's
-    header, so a later page is only read when page 1 doesn't.
-    """
-    for page in pages:
-        if meeting_type_in(header_text(page)):
-            return page
-    return pages[0] if pages else ""
 
 
 def detect(first_page: str, today: date) -> Proposal:

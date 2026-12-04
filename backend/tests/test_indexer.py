@@ -9,10 +9,14 @@ import psycopg
 import pytest
 from helpers import MODEL, PAGE_1, PAGE_2, FakeAnalyzer, fake_meeting, write_pdf
 
-from meeting_indexer import db, people
-from meeting_indexer.indexer import Analysis, RunStopped, index_file, index_paths
+from meeting_indexer import db, indexer, people
+from meeting_indexer.indexer import Analysis, RunStopped, analyze_document, index_file, index_paths
 from meeting_indexer.limits import run_with_time_limit
 from meeting_indexer.llm import Person
+from meeting_indexer.normalize import minutes_page
+
+# A signing service's cover page before e-signed minutes. Its date is the signing date, not the meeting's.
+SIGNING_COVER = "Allekirjoitukset\nEsimerkki Puheenjohtaja\nEsimerkki Sihteeri\nAllekirjoitettu 20.11.2025"
 
 
 class FailingFor(FakeAnalyzer):
@@ -375,3 +379,49 @@ def test_file_name_with_decomposed_umlaut_is_found_by_the_typed_name(
 
     assert db.load_meeting(conn, "pöytäkirja 2_2026.pdf") is not None
     assert db.get_document(conn, decomposed) is None  # stored in one form only
+
+
+def test_e_signed_minutes_are_read_from_the_page_after_the_cover_page(
+    conn: psycopg.Connection, root: Path
+) -> None:
+    signed = write_pdf(root / "allekirjoitettu.pdf", [SIGNING_COVER, PAGE_1, PAGE_2])
+
+    result = index_file(
+        conn, signed, root, FakeAnalyzer(fake_meeting(meeting_type="other", date=None)), MODEL
+    )
+
+    meeting = db.load_meeting(conn, "allekirjoitettu.pdf")
+    assert meeting is not None
+    assert (meeting.meeting_type, meeting.meeting_number, meeting.meeting_date) == (
+        "board",
+        "3/2019",
+        date(2019, 4, 2),
+    )
+    assert "the minutes start on page 2; the pages before it were read as a cover page" in result.warnings
+    # Every page is kept, so the agenda items link to their pages in the file.
+    assert (meeting.page_count, [t.page_no for t in meeting.topics]) == (3, [2, 2, 3])
+    # `mi refresh` classifies the meeting from the same page.
+    [stored] = db.stored_meetings(conn)
+    assert minutes_page(stored.opening_pages).startswith("Hallituksen kokous 3/2019")
+
+
+def test_the_model_reads_e_signed_minutes_without_the_cover_page(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    signed = write_pdf(root / "allekirjoitettu.pdf", [SIGNING_COVER, PAGE_1, PAGE_2])
+    read: list[list[str]] = []
+
+    class Extractor:
+        def __init__(self, host: str, model: str) -> None:
+            pass
+
+        def __call__(self, pages: list[str]):
+            read.append(pages)
+            return fake_meeting()
+
+    monkeypatch.setattr(indexer, "Extractor", Extractor)
+
+    analysis = analyze_document(signed, "http://localhost:11434", MODEL)
+
+    assert len(analysis.pages) == 3
+    assert read == [analysis.pages[1:]]

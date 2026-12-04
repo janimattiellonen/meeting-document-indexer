@@ -160,6 +160,8 @@ MEETING_KINDS: list[tuple[MeetingType, re.Pattern[str]]] = [
 ]
 # The letterhead, title, date and place: the type is stated here, before the agenda starts.
 HEADER_CHARS = 400
+# How many pages are looked at for where the minutes start. A signing service's cover page takes one.
+OPENING_PAGES = 3
 # "3/2019", "11/2019", "3-2/2014"; not part of a date or a longer number.
 MEETING_NUMBER = re.compile(r"(?<![\d./-])(\d{1,2}(?:-\d{1,2})?)/((?:19|20)\d\d)(?!\d)")
 # The board's first meeting, where it assigns its roles. Held late in the year, it's the next year's board.
@@ -188,6 +190,25 @@ def meeting_type_in(text: str) -> MeetingType | None:
         (m.start(), kind) for kind, pattern in MEETING_KINDS if (m := pattern.search(text))
     ]
     return min(hits)[1] if hits else None
+
+
+def minutes_start(pages: list[str]) -> int:
+    """The index of the page where the minutes start: the first of the opening pages whose header names a
+    meeting, and the first page if none does.
+
+    E-signed minutes start with the signing service's cover page: the signers, how and when they signed, and
+    the document's title well below its header. Every minutes indexed before e-signing names its meeting in
+    page 1's header, so a later page is only chosen when page 1 doesn't.
+    """
+    for i, page in enumerate(pages[:OPENING_PAGES]):
+        if meeting_type_in(header_text(page)):
+            return i
+    return 0
+
+
+def minutes_page(pages: list[str]) -> str:
+    """The text of the page where the minutes start; empty for a document without pages."""
+    return pages[minutes_start(pages)] if pages else ""
 
 
 def classify_meeting(
