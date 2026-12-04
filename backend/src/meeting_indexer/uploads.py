@@ -51,13 +51,6 @@ class Proposal:
 
 
 @dataclass(frozen=True)
-class Detection:
-    proposal: Proposal
-    # A board meeting's term, for suggest_number when the header has no number. None for other kinds.
-    term_year: int | None
-
-
-@dataclass(frozen=True)
 class Filing:
     """What a document is called and where it goes, from a proposal without problems."""
 
@@ -77,7 +70,7 @@ def parse_number(text: str) -> tuple[int, int] | None:
     return (number, year) if number > 0 else None
 
 
-def detect(first_page: str, today: date) -> Detection:
+def detect(first_page: str, today: date) -> Proposal:
     """The kind, date and number the first page states. Anything not found is left for the preview."""
     day = first_date_in_text(first_page, today)
     # No title and an "other" fallback: only what the header says counts.
@@ -86,23 +79,33 @@ def detect(first_page: str, today: date) -> Detection:
 
     if kind.meeting_type == "board":
         if EXTRAORDINARY_BOARD_MEETING.search(header):
-            return Detection(Proposal("board_extraordinary", day), None)
+            return Proposal("board_extraordinary", day)
         parsed = parse_number(kind.number) if kind.number else None
         number = f"{parsed[0]}/{parsed[1]}" if parsed else None
         # Recent organizing meetings don't call themselves that, but meeting 1 held in the autumn before its
         # term starts is the new board's first meeting, which is the organizing meeting.
         first_before_term = day is not None and day.month >= 9 and parsed == (1, day.year + 1)
         organizing = first_before_term or ORGANIZING_MEETING.search(header) is not None
-        return Detection(Proposal("board", day, number, organizing), kind.term_year)
+        return Proposal("board", day, number, organizing)
     if kind.meeting_type in ("spring_general", "autumn_general", "extraordinary"):
-        return Detection(Proposal(kind.meeting_type, day), None)
-    return Detection(Proposal(None, day), None)
+        return Proposal(kind.meeting_type, day)
+    return Proposal(None, day)
 
 
-def suggest_number(term_year: int, taken: Iterable[str]) -> str:
-    """The next board meeting number in a term: one more than the highest of the taken ones ("4/2026")."""
-    numbers = [number for number, year in filter(None, map(parse_number, taken)) if year == term_year]
-    return f"{max(numbers, default=0) + 1}/{term_year}"
+def suggest_number(proposal: Proposal, taken: Iterable[str]) -> str | None:
+    """The number to propose for a regular board meeting without one; None when there is nothing to propose.
+
+    An organizing meeting is meeting 1 of its term, which is the next year's when it's held from September
+    on. Any other meeting is in the term of its date's year and gets one more than the highest taken number
+    there ("4/2026"). A number already filled in is never replaced.
+    """
+    day = proposal.meeting_date
+    if proposal.kind != "board" or day is None or (proposal.number and proposal.number.strip()):
+        return None
+    if proposal.organizing:
+        return f"1/{day.year + 1 if day.month >= 9 else day.year}"
+    numbers = [number for number, year in filter(None, map(parse_number, taken)) if year == day.year]
+    return f"{max(numbers, default=0) + 1}/{day.year}"
 
 
 def problems(proposal: Proposal, today: date) -> list[Problem]:

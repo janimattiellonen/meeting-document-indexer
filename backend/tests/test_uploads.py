@@ -1,4 +1,5 @@
 import unicodedata
+from dataclasses import replace
 from datetime import date
 
 import pytest
@@ -166,7 +167,7 @@ def test_a_proposal_with_problems_cannot_be_filed() -> None:
     ],
 )
 def test_detect_reads_the_header(first_page: str, expected: Proposal) -> None:
-    assert detect(first_page, TODAY).proposal == expected
+    assert detect(first_page, TODAY) == expected
 
 
 @pytest.mark.parametrize(
@@ -183,23 +184,50 @@ def test_detect_reads_the_header(first_page: str, expected: Proposal) -> None:
     ],
 )
 def test_meeting_one_before_its_term_is_the_organizing_meeting(first_page: str, organizing: bool) -> None:
-    assert detect(first_page, TODAY).proposal.organizing is organizing
+    assert detect(first_page, TODAY).organizing is organizing
 
 
 def test_a_detected_board_meeting_is_ready_to_file() -> None:
-    proposal = detect("Esimerkkiseura ry PÖYTÄKIRJA 4/2031 Hallituksen kokous 12.5.2031", TODAY).proposal
+    proposal = detect("Esimerkkiseura ry PÖYTÄKIRJA 4/2031 Hallituksen kokous 12.5.2031", TODAY)
     assert filing(proposal, TODAY).rel_path == "2031/4-2031/4_2031 Pöytäkirja.pdf"
 
 
-def test_detect_gives_the_term_for_suggesting_a_missing_number() -> None:
-    assert detect("Hallituksen kokous\nAika: 12.7.2031", TODAY).term_year == 2031
-    # An organizing meeting held in the autumn is the next year's board.
-    assert detect("Hallituksen järjestäytymiskokous Aika: 10.12.2031", TODAY).term_year == 2032
-    assert detect("Yhdistyksen syyskokous 2031 Aika: 7.11.2031", TODAY).term_year is None
+# As stored: leading zeros, other terms and sub-numbers occur.
+TAKEN = ["1/2031", "2/2031", "03/2031", "9/2030", "3-2/2031"]
 
 
-def test_suggested_number_follows_the_highest_in_the_term() -> None:
-    # As stored: leading zeros, other terms and sub-numbers occur.
-    taken = ["1/2031", "2/2031", "03/2031", "9/2030", "3-2/2031"]
-    assert suggest_number(2031, taken) == "4/2031"
-    assert suggest_number(2032, taken) == "1/2032"
+def test_suggested_number_follows_the_highest_in_the_term_of_the_date() -> None:
+    assert suggest_number(detect("Hallituksen kokous\nAika: 12.7.2031", TODAY), TAKEN) == "4/2031"
+    # Without a number, an autumn meeting is in the term of its date's year, not the next one.
+    assert suggest_number(Proposal("board", date(2031, 12, 8)), TAKEN) == "4/2031"
+    assert suggest_number(Proposal("board", date(2032, 2, 3)), TAKEN) == "1/2032"
+
+
+@pytest.mark.parametrize(
+    ("proposal", "expected"),
+    [
+        # Held from September on, the organizing meeting is the next year's board.
+        (Proposal("board", date(2031, 12, 8), organizing=True), "1/2032"),
+        (Proposal("board", date(2031, 2, 3), organizing=True), "1/2031"),
+        (detect("Hallituksen järjestäytymiskokous Aika: 10.12.2031", TODAY), "1/2032"),
+    ],
+)
+def test_an_organizing_meeting_without_a_number_is_meeting_one(proposal: Proposal, expected: str) -> None:
+    assert suggest_number(proposal, TAKEN) == expected
+    assert problems(replace(proposal, number=expected), TODAY) == []
+
+
+@pytest.mark.parametrize(
+    "proposal",
+    [
+        # A number already there is kept, even if marking the meeting organizing makes it wrong.
+        Proposal("board", date(2031, 5, 12), "4/2031", organizing=True),
+        Proposal("board", date(2031, 5, 12), "4/2031"),
+        Proposal("board", None),
+        Proposal("board_extraordinary", date(2031, 5, 12)),
+        Proposal("spring_general", date(2031, 4, 25)),
+        Proposal(None, date(2031, 5, 12)),
+    ],
+)
+def test_nothing_is_suggested_without_a_board_meeting_to_number(proposal: Proposal) -> None:
+    assert suggest_number(proposal, TAKEN) is None
