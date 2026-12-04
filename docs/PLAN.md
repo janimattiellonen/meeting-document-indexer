@@ -450,7 +450,8 @@ One document must never hold up a run, and nothing a run skips may go unrecorded
 - Built so far: `/api/search` with `q` (1–200 characters), `year_from`/`year_to` (1900–2999),
   `type` and `sort` (`relevance`, `oldest`, `newest`), full-text only; `/api/meetings` without
   filters; `/api/meetings/{id}`; `/api/documents/{id}/file`; `/api/people`, `/api/people/{id}`,
-  `/api/boards` and `/api/boards/{year}`. The `person` search filter isn't built.
+  `/api/boards` and `/api/boards/{year}`; and `/api/uploads` except the confirmation (§12). The
+  `person` search filter isn't built.
 - The API binds to `127.0.0.1` only.
 - The OpenAPI schema is exported to `frontend/app/api/schema.d.ts` with a `pnpm gen:api` script.
 
@@ -544,8 +545,11 @@ So about 1 file in 20 needs a correction, which is what the preview is for.
   rule above) and the date's year otherwise.
 - **Only meeting 1 can be the organizing meeting.** The mark is valid for a board meeting numbered
   `1/<term>`, and any other number with it is an error that blocks the confirmation. Marking a file
-  organizing doesn't change a number already there; it only fills in `1/<term>` when the number is
-  empty.
+  organizing doesn't change a number read from the file or typed in; it only fills in `1/<term>` when
+  the number is empty or a suggestion.
+- **A suggested number follows the fields** until a number is typed in. Changing the date or the
+  organizing mark, or making a file without a number a regular board meeting, proposes the next free
+  number again, so a corrected date doesn't leave a number from the wrong term behind.
 - **No text layer** (a scan): nothing is detected, and you fill in the fields. The document is filed
   and recorded as `no_text`, as today. Its confirmed values are stored for when OCR exists.
 - **A file can be saved** once it has a kind and a date, and a regular board meeting also needs a
@@ -687,6 +691,7 @@ upload_files (                              -- removing a file from a batch dele
   kind           text,                      -- board | board_extraordinary | spring_general | autumn_general | extraordinary
   organizing     boolean not null default false,
   meeting_number text,                      -- "4/2026", regular board meetings only
+  number_suggested boolean not null default false,  -- the number is the proposed next one, not read or typed
   meeting_date   date,
   detected       jsonb not null,            -- what detection found, to mark fields as detected or suggested
   rel_path       text,                      -- set when filed

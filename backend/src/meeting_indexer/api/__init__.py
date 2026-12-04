@@ -2,20 +2,27 @@
 
 import mimetypes
 from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Annotated
+from uuid import UUID
 
 import psycopg
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi import Path as PathParam
 from fastapi.responses import FileResponse
 from psycopg_pool import ConnectionPool
+from pydantic import BaseModel, ConfigDict, Field
 
-from meeting_indexer import boards, db, people, search
+from meeting_indexer import batches, boards, db, people, search
 from meeting_indexer.config import Settings, get_settings
 from meeting_indexer.llm import MeetingType
+from meeting_indexer.uploads import UploadKind
+
+# Sent by the app with every request that changes something; see require_app_header.
+APP_HEADER = "X-Meeting-Indexer"
 
 
 def connection(request: Request) -> Iterator[psycopg.Connection]:
@@ -23,10 +30,21 @@ def connection(request: Request) -> Iterator[psycopg.Connection]:
         yield conn
 
 
+def require_app_header(request: Request) -> None:
+    """A request that changes something must carry X-Meeting-Indexer: 1.
+
+    Any web page open in the same browser can post a form to 127.0.0.1:8000. It can't add a custom header
+    without the browser first asking the API's permission (a CORS preflight), which the API never gives.
+    The app is local and has no login, so this is its only protection.
+    """
+    if request.method not in ("GET", "HEAD", "OPTIONS") and request.headers.get(APP_HEADER) != "1":
+        raise HTTPException(403, f"the {APP_HEADER} header is missing")
+
+
 Conn = Annotated[psycopg.Connection, Depends(connection)]
 # Bounded so the value always fits the SQL int it is compared as; the frontend accepts the same range.
 Year = Annotated[int | None, Query(ge=1900, le=2999)]
-router = APIRouter(prefix="/api")
+router = APIRouter(prefix="/api", dependencies=[Depends(require_app_header)])
 
 
 @dataclass
@@ -124,6 +142,98 @@ def document_file(request: Request, conn: Conn, document_id: int) -> FileRespons
     return FileResponse(path, media_type=media_type, filename=path.name, content_disposition_type="inline")
 
 
+class FileChanges(BaseModel):
+    """The fields to change. A field left out keeps its value; null clears it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: UploadKind | None = None
+    meeting_date: date | None = None
+    number: Annotated[str, Field(max_length=20)] | None = None
+    organizing: bool = False
+
+
+@router.post("/uploads", status_code=201)
+def upload(request: Request, conn: Conn, files: Annotated[list[UploadFile], File()]) -> batches.Batch:
+    """Stage PDFs as a new batch and propose their fields. Nothing is written under DOCS_ROOT.
+
+    400 if a file isn't a PDF and 413 if one is over 50 MB, with the file's name; nothing is kept then.
+    """
+    incoming = [batches.Incoming(f.filename or "", f.file) for f in files]
+    try:
+        batch_id = batches.create_batch(conn, request.app.state.uploads_root, incoming, date.today())
+    except batches.RejectedFile as e:
+        status = 413 if e.reason == "too_large" else 400
+        raise HTTPException(status, {"reason": e.reason, "file": e.name}) from None
+    return _batch(request, conn, batch_id)
+
+
+@router.get("/uploads")
+def upload_batches(conn: Conn) -> list[batches.BatchSummary]:
+    """The latest batches, newest first."""
+    return batches.list_batches(conn)
+
+
+@router.get("/uploads/{batch_id}")
+def upload_batch(request: Request, conn: Conn, batch_id: UUID) -> batches.Batch:
+    """The batch's files with their fields, titles, paths, problems and warnings."""
+    return _batch(request, conn, batch_id)
+
+
+@router.get("/uploads/{batch_id}/files/{file_id}/pdf", response_class=FileResponse)
+def staged_pdf(request: Request, conn: Conn, batch_id: UUID, file_id: int) -> FileResponse:
+    """The uploaded PDF, for the preview, while it's in the holding folder."""
+    found = batches.staged_file(conn, request.app.state.uploads_root, batch_id, file_id)
+    if found is None:
+        raise HTTPException(404, "file not found")
+    path, name = found
+    return FileResponse(path, media_type="application/pdf", filename=name, content_disposition_type="inline")
+
+
+@router.patch("/uploads/{batch_id}/files/{file_id}")
+def change_upload_file(
+    request: Request, conn: Conn, batch_id: UUID, file_id: int, changes: FileChanges
+) -> batches.BatchFile:
+    """Change a file's fields. Returns it with its title, path, problems and warnings recomputed."""
+    with _unless_confirmed():
+        found = batches.update_file(conn, batch_id, file_id, changes.model_dump(exclude_unset=True))
+    if not found:
+        raise HTTPException(404, "file not found")
+    return next(f for f in _batch(request, conn, batch_id).files if f.id == file_id)
+
+
+@router.delete("/uploads/{batch_id}/files/{file_id}", status_code=204)
+def remove_upload_file(request: Request, conn: Conn, batch_id: UUID, file_id: int) -> None:
+    with _unless_confirmed():
+        found = batches.remove_file(conn, request.app.state.uploads_root, batch_id, file_id)
+    if not found:
+        raise HTTPException(404, "file not found")
+
+
+@router.delete("/uploads/{batch_id}", status_code=204)
+def discard_upload_batch(request: Request, conn: Conn, batch_id: UUID) -> None:
+    """Discard a batch in preview and its files."""
+    with _unless_confirmed():
+        found = batches.discard_batch(conn, request.app.state.uploads_root, batch_id)
+    if not found:
+        raise HTTPException(404, "batch not found")
+
+
+def _batch(request: Request, conn: Conn, batch_id: UUID) -> batches.Batch:
+    found = batches.load_batch(conn, batch_id, request.app.state.docs_root, date.today())
+    if found is None:
+        raise HTTPException(404, "batch not found")
+    return found
+
+
+@contextmanager
+def _unless_confirmed() -> Iterator[None]:
+    try:
+        yield
+    except batches.BatchConfirmed:
+        raise HTTPException(409, "the batch has been confirmed") from None
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
     pool = ConnectionPool(
@@ -140,5 +250,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(title="Meeting indexer", lifespan=lifespan, docs_url=None, redoc_url=None)
     app.state.pool = pool
     app.state.docs_root = settings.docs_root.resolve()
+    app.state.uploads_root = settings.uploads_root.resolve()
     app.include_router(router)
     return app

@@ -46,4 +46,6 @@ def database_url() -> Iterator[str]:
 def conn(database_url: str) -> Iterator[psycopg.Connection]:
     with psycopg.connect(database_url, autocommit=True) as connection:
         yield connection
-        connection.execute("TRUNCATE documents, people RESTART IDENTITY CASCADE")
+        connection.execute(
+            "TRUNCATE documents, people, upload_batches, confirmed_meetings RESTART IDENTITY CASCADE"
+        )

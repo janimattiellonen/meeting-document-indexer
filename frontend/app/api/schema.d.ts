@@ -172,6 +172,97 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/uploads": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Upload Batches
+         * @description The latest batches, newest first.
+         */
+        get: operations["upload_batches_api_uploads_get"];
+        put?: never;
+        /**
+         * Upload
+         * @description Stage PDFs as a new batch and propose their fields. Nothing is written under DOCS_ROOT.
+         *
+         *     400 if a file isn't a PDF and 413 if one is over 50 MB, with the file's name; nothing is kept then.
+         */
+        post: operations["upload_api_uploads_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/uploads/{batch_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Upload Batch
+         * @description The batch's files with their fields, titles, paths, problems and warnings.
+         */
+        get: operations["upload_batch_api_uploads__batch_id__get"];
+        put?: never;
+        post?: never;
+        /**
+         * Discard Upload Batch
+         * @description Discard a batch in preview and its files.
+         */
+        delete: operations["discard_upload_batch_api_uploads__batch_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/uploads/{batch_id}/files/{file_id}/pdf": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Staged Pdf
+         * @description The uploaded PDF, for the preview, while it's in the holding folder.
+         */
+        get: operations["staged_pdf_api_uploads__batch_id__files__file_id__pdf_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/uploads/{batch_id}/files/{file_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Remove Upload File */
+        delete: operations["remove_upload_file_api_uploads__batch_id__files__file_id__delete"];
+        options?: never;
+        head?: never;
+        /**
+         * Change Upload File
+         * @description Change a file's fields. Returns it with its title, path, problems and warnings recomputed.
+         */
+        patch: operations["change_upload_file_api_uploads__batch_id__files__file_id__patch"];
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -188,6 +279,63 @@ export interface components {
             person_id: number;
             /** Person Name */
             person_name: string;
+        };
+        /** Batch */
+        Batch: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Confirmed At */
+            confirmed_at: string | null;
+            /** Files */
+            files: components["schemas"]["BatchFile"][];
+        };
+        /** BatchFile */
+        BatchFile: {
+            /** Id */
+            id: number;
+            /** Original Name */
+            original_name: string;
+            /** Page Count */
+            page_count: number | null;
+            fields: components["schemas"]["Proposal"];
+            detected: components["schemas"]["Proposal"];
+            /** Number Suggested */
+            number_suggested: boolean;
+            /** Title */
+            title: string | null;
+            /** Rel Path */
+            rel_path: string | null;
+            /** Problems */
+            problems: ("kind_missing" | "date_missing" | "date_implausible" | "number_missing" | "number_invalid" | "number_year" | "organizing_number")[];
+            /** Warnings */
+            warnings: components["schemas"]["UploadWarning"][];
+            /** Ready */
+            ready: boolean;
+        };
+        /** BatchSummary */
+        BatchSummary: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Confirmed At */
+            confirmed_at: string | null;
+            /** File Count */
+            file_count: number;
         };
         /** Board */
         Board: {
@@ -243,6 +391,28 @@ export interface components {
             year: number;
             /** Meetings */
             meetings: number;
+        };
+        /** Body_upload_api_uploads_post */
+        Body_upload_api_uploads_post: {
+            /** Files */
+            files: string[];
+        };
+        /**
+         * FileChanges
+         * @description The fields to change. A field left out keeps its value; null clears it.
+         */
+        FileChanges: {
+            /** Kind */
+            kind?: ("board" | "board_extraordinary" | "spring_general" | "autumn_general" | "extraordinary") | null;
+            /** Meeting Date */
+            meeting_date?: string | null;
+            /** Number */
+            number?: string | null;
+            /**
+             * Organizing
+             * @default false
+             */
+            organizing: boolean;
         };
         /** HTTPValidationError */
         HTTPValidationError: {
@@ -391,6 +561,23 @@ export interface components {
             /** Board Years */
             board_years: number[];
         };
+        /**
+         * Proposal
+         * @description The fields checked in the preview. The number and organizing apply to regular board meetings only.
+         */
+        Proposal: {
+            /** Kind */
+            kind: ("board" | "board_extraordinary" | "spring_general" | "autumn_general" | "extraordinary") | null;
+            /** Meeting Date */
+            meeting_date: string | null;
+            /** Number */
+            number?: string | null;
+            /**
+             * Organizing
+             * @default false
+             */
+            organizing: boolean;
+        };
         /** Role */
         Role: {
             /** Name */
@@ -441,6 +628,22 @@ export interface components {
             page_no: number | null;
             /** Id */
             id: number;
+        };
+        /** UploadWarning */
+        UploadWarning: {
+            /**
+             * Code
+             * @enum {string}
+             */
+            code: "same_file" | "same_file_in_batch" | "same_meeting" | "same_meeting_in_batch" | "path_exists" | "in_other_batch";
+            /** Skips */
+            skips: boolean;
+            /** Meeting Id */
+            meeting_id?: number | null;
+            /** File Id */
+            file_id?: number | null;
+            /** Batch Id */
+            batch_id?: string | null;
         };
         /** ValidationError */
         ValidationError: {
@@ -702,6 +905,215 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upload_batches_api_uploads_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BatchSummary"][];
+                };
+            };
+        };
+    };
+    upload_api_uploads_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_upload_api_uploads_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Batch"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upload_batch_api_uploads__batch_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                batch_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Batch"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    discard_upload_batch_api_uploads__batch_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                batch_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    staged_pdf_api_uploads__batch_id__files__file_id__pdf_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                batch_id: string;
+                file_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remove_upload_file_api_uploads__batch_id__files__file_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                batch_id: string;
+                file_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    change_upload_file_api_uploads__batch_id__files__file_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                batch_id: string;
+                file_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FileChanges"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BatchFile"];
+                };
             };
             /** @description Validation Error */
             422: {
