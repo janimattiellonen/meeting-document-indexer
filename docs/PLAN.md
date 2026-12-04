@@ -189,7 +189,7 @@ meeting-indexer/
 |---|---|---|---|
 | `db` | `pgvector/pgvector:pg17` | `127.0.0.1:5434:5432` | Named volume `pgdata`, healthcheck `pg_isready` |
 | `migrate` | `ghcr.io/amacneil/dbmate` | – | Runs `dbmate up`, `depends_on: db (healthy)` |
-| `api` | `backend/Dockerfile` | `127.0.0.1:8000:8000` | Profile `app`; docs dir mounted at `/docs`, read-write for uploads (§12) |
+| `api` | `backend/Dockerfile` | `127.0.0.1:8000:8000` | Profile `app`; docs dir mounted at `/docs`, read-write for uploads; `UPLOADS_ROOT` mounted at `/uploads` (§12) |
 | `web` | `frontend/Dockerfile` (static build served by nginx or by FastAPI) | `127.0.0.1:5180:80` | Profile `app` |
 
 - **Development:** only `db` and `migrate` run in Docker. API, indexer and frontend run natively
@@ -200,7 +200,8 @@ meeting-indexer/
   compose, the API reaches the database as host `db`, so the local-host check in `config.py`
   must also accept the compose service name then.
 - Ports 5432 and 5433 are already used by other containers on this machine, hence 5434.
-- `.env`: `POSTGRES_*`, `DATABASE_URL`, `DOCS_ROOT` (default `./data/documents`), `OLLAMA_HOST`,
+- `.env`: `POSTGRES_*`, `DATABASE_URL`, `DOCS_ROOT` (default `./data/documents`), `UPLOADS_ROOT` (default
+  `./data/uploads`, the holding folder of §12), `OLLAMA_HOST`,
   `LLM_MODEL`, `EMBED_MODEL`.
 
 ---
@@ -497,7 +498,7 @@ update a file, and it doesn't rename existing files or change existing titles.
 ### Flow
 
 1. **Upload.** "Lisää pöytäkirjoja" (`/lisaa`) takes one or more PDFs. They go to a holding folder,
-   `data/uploads/<batch>/`, never straight into `DOCS_ROOT`, because `mi index` picks up everything
+   `UPLOADS_ROOT/<batch>/` (default `data/uploads/`), never straight into `DOCS_ROOT`, because `mi index` picks up everything
    there.
 2. **Detect.** For each file, the server reads the text and proposes the kind, number and date from
    page 1 (see "Detection" below). Reading runs in the time-limited worker of `limits.py`, 30 s per
@@ -728,7 +729,7 @@ Each step is usable on its own:
 - `OLLAMA_HOST` must point to localhost. The config refuses to start if it doesn't.
 - `HF_HUB_OFFLINE=1` is set after the reranker model has been downloaded once.
 - The documents directory is mounted `:ro`, except for the API, which adds uploaded files to it (§12).
-  The file endpoints reject paths outside `DOCS_ROOT` and the upload holding folder (resolves
+  The file endpoints reject paths outside `DOCS_ROOT` and `UPLOADS_ROOT` (resolves
   symlinks, blocks `..`).
 - **The GitHub repository is public**, so nothing derived from real documents may be committed.
   `.gitignore` covers `data/`, all document file types, `.env`, database dumps and
