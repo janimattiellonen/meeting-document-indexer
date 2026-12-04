@@ -27,7 +27,13 @@ UploadKind = Literal["board", "board_extraordinary", "spring_general", "autumn_g
 
 # What keeps a file from being saved. The web app words them in Finnish.
 Problem = Literal[
-    "kind_missing", "date_missing", "date_implausible", "number_missing", "number_invalid", "number_year"
+    "kind_missing",
+    "date_missing",
+    "date_implausible",
+    "number_missing",
+    "number_invalid",
+    "number_year",
+    "organizing_number",
 ]
 
 # "4/2026", also typed as "04/2026", "4-2026" or "4_2026". Not "3-2/2014": new numbers have no sub-numbers.
@@ -118,6 +124,9 @@ def problems(proposal: Proposal, today: date) -> list[Problem]:
         # "1/2027" can be held in December 2026, but a term further off is a typo.
         elif day and parsed[1] not in (day.year, day.year + 1):
             found.append("number_year")
+        # The new board's first meeting is by definition its organizing meeting, so no other number is.
+        elif proposal.organizing and parsed[0] != 1:
+            found.append("organizing_number")
     return found
 
 

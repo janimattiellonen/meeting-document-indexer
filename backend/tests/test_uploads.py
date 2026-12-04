@@ -86,6 +86,14 @@ def test_number_and_organizing_apply_to_regular_board_meetings_only() -> None:
     assert filing(proposal, TODAY).meeting_number is None
 
 
+def test_only_meeting_one_can_be_the_organizing_meeting() -> None:
+    proposal = Proposal("board", date(2031, 5, 12), "4/2031", organizing=True)
+    assert problems(proposal, TODAY) == ["organizing_number"]
+    with pytest.raises(ValueError):
+        filing(proposal, TODAY)
+    assert problems(Proposal("board", date(2031, 5, 12), "1/2031", organizing=True), TODAY) == []
+
+
 def test_paths_are_nfc_like_every_stored_path() -> None:
     path = filing(Proposal("board", date(2031, 12, 8), "1/2032", organizing=True), TODAY).rel_path
     assert unicodedata.is_normalized("NFC", path)
