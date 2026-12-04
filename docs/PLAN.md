@@ -698,11 +698,6 @@ Each step is usable on its own:
 4. Background indexing, the lock and the batch page's progress.
 5. Deleting old unconfirmed batches.
 
-### Open question
-
-- **The button text:** "Lisää pöytäkirjoja", or "Lataa kokouksen pöytäkirja" as first suggested?
-  *Lataa* also reads as *download*.
-
 ---
 
 ## 13. Quality and testing
