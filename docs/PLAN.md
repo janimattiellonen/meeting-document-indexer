@@ -527,8 +527,11 @@ Measured on the 126 indexed documents, using page 1 alone and no LLM:
 So about 1 file in 20 needs a correction, which is what the preview is for.
 
 - **Kind:** `normalize.meeting_type_in` on the header. A board meeting whose header says
-  *ylimääräinen* is an extraordinary board meeting. *Järjestäytymiskokous* marks the organizing
-  meeting.
+  *ylimääräinen* is an extraordinary board meeting.
+- **Organizing meeting:** the header says *järjestäytymiskokous*, or it is meeting 1 held from
+  September on, before its term starts. The second rule is needed because the organizing meetings of
+  2024–2026 never use the word; only their folder names do. The new board's first meeting is by
+  definition its organizing meeting.
 - **Date:** `normalize.first_date_in_text` on page 1.
 - **Number,** regular board meetings only: `normalize.MEETING_NUMBER` in the header, as `4/2026`.
   The year in it is the board's term, which must be the date's year or the next one. Without a
