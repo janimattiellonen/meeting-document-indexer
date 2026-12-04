@@ -102,7 +102,7 @@ What this means for the plan:
 ```
                        ┌──────────────────────────── macOS host ───────────────────────────┐
                        │                                                                    │
-  documents dir (ro) ──┼──► Indexer CLI (Python) ──┐                                        │
+  documents dir      ──┼──► Indexer CLI (Python) ──┐                                        │
                        │                           │  structured extraction, embeddings    │
                        │                           ├──────────────► Ollama (native, Metal)  │
                        │   FastAPI (Python) ───────┤                 qwen3.8:27b-mlx         │
