@@ -1,0 +1,169 @@
+import type { BatchFile, FileChanges, UploadKind, UploadProblem, UploadWarning } from "~/api/client";
+
+// From the generated API schema: a kind added to the backend fails typecheck until it has a label here.
+// The order is the order of the kind select.
+export const UPLOAD_KINDS: Record<UploadKind, string> = {
+  board: "Hallituksen kokous",
+  board_extraordinary: "Ylimääräinen hallituksen kokous",
+  spring_general: "Kevätkokous",
+  autumn_general: "Syyskokous",
+  extraordinary: "Ylimääräinen yhdistyksen kokous",
+};
+
+/** What happens to a file at confirmation. A skipped file doesn't need fixing: it's left out either way. */
+export type FileStatus = "ready" | "skipped" | "fix";
+
+export const FILE_STATUSES: Record<FileStatus, string> = {
+  ready: "Valmis",
+  skipped: "Ohitetaan",
+  fix: "Korjattavaa",
+};
+
+export function fileStatus(file: BatchFile): FileStatus {
+  if (file.warnings.some((warning) => warning.skips)) {
+    return "skipped";
+  }
+  return file.ready ? "ready" : "fix";
+}
+
+/** "valmiina 2 · ohitetaan 1": how many files are in each status, leaving out the empty ones. */
+export function statusSummary(files: BatchFile[]): string {
+  const counts: Record<FileStatus, number> = { ready: 0, skipped: 0, fix: 0 };
+  for (const file of files) {
+    counts[fileStatus(file)] += 1;
+  }
+  const parts: [string, number][] = [
+    ["valmiina", counts.ready],
+    ["ohitetaan", counts.skipped],
+    ["korjattavaa", counts.fix],
+  ];
+  return parts
+    .filter(([, count]) => count > 0)
+    .map(([label, count]) => `${label} ${count}`)
+    .join(" · ");
+}
+
+export function fileCount(count: number): string {
+  return count === 1 ? "1 tiedosto" : `${count} tiedostoa`;
+}
+
+export function problemMessage(problem: UploadProblem): string {
+  return PROBLEMS[problem];
+}
+
+/** The warning as a sentence. The page adds the link to the meeting, file or batch it names. */
+export function warningMessage(warning: UploadWarning): string {
+  switch (warning.code) {
+    case "same_file":
+      return warning.meeting_id ? "Sama tiedosto on jo indeksoitu." : "Sama tiedosto on jo lisätty aiemmin.";
+    case "same_file_in_batch":
+      return "Sama tiedosto on tässä lisäyksessä jo aiemmin.";
+    case "same_meeting":
+      return warning.meeting_id
+        ? "Sama kokous on jo indeksoitu."
+        : "Sama kokous on jo lisätty, ja se odottaa indeksointia.";
+    case "same_meeting_in_batch":
+      return "Toinen tämän lisäyksen tiedosto on sama kokous.";
+    case "path_exists":
+      return "Tällä polulla on jo tiedosto.";
+    case "in_other_batch":
+      return "Sama tiedosto on myös toisessa keskeneräisessä lisäyksessä. Se tallennetaan siitä lisäyksestä, joka vahvistetaan ensin.";
+  }
+}
+
+/** "tunnistettu" while a field has the value read from the file, "ehdotus" for a proposed number. */
+export function fieldHint(file: BatchFile, field: Field): string | null {
+  if (field === "number" && file.number_suggested) {
+    return "ehdotus";
+  }
+  const value = file.fields[field];
+  return value && value === file.detected[field] ? "tunnistettu" : null;
+}
+
+export function isBatchId(value: string): boolean {
+  return BATCH_ID.test(value);
+}
+
+/**
+ * The fields a file's form sent, as changes for the API. A field the form didn't send keeps its value, and an
+ * empty one is cleared. Send only the changed field: a number sent counts as typed in, and stops following
+ * the date as a suggestion.
+ */
+export function parseFileChanges(formData: FormData): FileChanges {
+  const changes: FileChanges = {};
+  const kind = formData.get("kind");
+  if (typeof kind === "string") {
+    changes.kind = isUploadKind(kind) ? kind : null;
+  }
+  const meetingDate = formData.get("meeting_date");
+  if (typeof meetingDate === "string") {
+    changes.meeting_date = ISO_DATE.test(meetingDate) ? meetingDate : null;
+  }
+  const number = formData.get("number");
+  if (typeof number === "string") {
+    changes.number = number.trim() || null;
+  }
+  const organizing = formData.get("organizing");
+  if (typeof organizing === "string") {
+    changes.organizing = organizing === "true";
+  }
+  return changes;
+}
+
+/** The chosen files. With none chosen, a browser still sends one empty, nameless file. */
+export function chosenFiles(formData: FormData): File[] {
+  return formData.getAll("files").filter((value): value is File => value instanceof File && value.size > 0);
+}
+
+/** Why the API refused an upload. It keeps none of the files then, not even the valid ones. */
+export function uploadErrorMessage(status: number, error: unknown): string {
+  if (isRejectedUpload(error)) {
+    const problem = error.detail.reason === "too_large" ? "on yli 50 Mt" : "ei ole PDF-tiedosto";
+    return `${error.detail.file} ${problem}. Yhtään tiedostoa ei otettu vastaan.`;
+  }
+  return `Tiedostojen lähetys ei onnistunut (virhe ${status}).`;
+}
+
+export function changeErrorMessage(status: number): string {
+  switch (status) {
+    case 404:
+      return "Tiedostoa tai lisäystä ei enää ole.";
+    case 409:
+      return "Lisäys on jo vahvistettu, joten sitä ei voi enää muuttaa.";
+    case 422:
+      return "Palvelin ei hyväksynyt arvoa.";
+    default:
+      return `Muutos ei onnistunut (virhe ${status}).`;
+  }
+}
+
+type Field = keyof BatchFile["fields"];
+
+type RejectedUpload = { detail: { reason: "not_pdf" | "too_large"; file: string } };
+
+const PROBLEMS: Record<UploadProblem, string> = {
+  kind_missing: "Valitse kokouksen laji.",
+  date_missing: "Päivämäärä puuttuu.",
+  date_implausible: "Päivämäärä ei voi olla ennen vuotta 2000 eikä yli kuukauden päässä.",
+  number_missing: "Hallituksen kokoukselta puuttuu numero.",
+  number_invalid: "Numeron pitää olla muotoa 4/2026.",
+  number_year: "Numeron vuoden pitää olla kokouksen vuosi tai sitä seuraava.",
+  organizing_number: "Järjestäytymiskokous on aina kauden kokous 1.",
+};
+
+const BATCH_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+function isUploadKind(value: string): value is UploadKind {
+  // hasOwn, not `in`: "toString" is in every object.
+  return Object.hasOwn(UPLOAD_KINDS, value);
+}
+
+function isRejectedUpload(error: unknown): error is RejectedUpload {
+  if (typeof error !== "object" || error === null || !("detail" in error)) {
+    return false;
+  }
+  const detail = error.detail;
+  return typeof detail === "object" && detail !== null && "reason" in detail && "file" in detail;
+}

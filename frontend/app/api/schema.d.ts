@@ -408,11 +408,8 @@ export interface components {
             meeting_date?: string | null;
             /** Number */
             number?: string | null;
-            /**
-             * Organizing
-             * @default false
-             */
-            organizing: boolean;
+            /** Organizing */
+            organizing?: boolean;
         };
         /** HTTPValidationError */
         HTTPValidationError: {

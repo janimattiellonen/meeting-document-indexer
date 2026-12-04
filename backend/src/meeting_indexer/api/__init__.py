@@ -150,7 +150,9 @@ class FileChanges(BaseModel):
     kind: UploadKind | None = None
     meeting_date: date | None = None
     number: Annotated[str, Field(max_length=20)] | None = None
-    organizing: bool = False
+    # A factory, not `= False`: a default in the schema makes the generated TypeScript type require the field,
+    # and an app that must send it with every change can undo one it made a moment earlier.
+    organizing: bool = Field(default_factory=lambda: False)
 
 
 @router.post("/uploads", status_code=201)
