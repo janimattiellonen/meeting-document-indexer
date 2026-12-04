@@ -11,6 +11,7 @@ import {
   fileCount,
   fileStatus,
   isBatchId,
+  pageCount,
   parseFileChanges,
   problemMessage,
   statusSummary,
@@ -203,7 +204,7 @@ function FileCard(props: FileCardProps) {
         <StatusBadge status={fileStatus(props.file)} />
       </div>
       <p className="mt-0.5 text-xs text-stone-500">
-        {props.file.page_count === null ? "Sivumäärä ei tiedossa" : `${props.file.page_count} s.`}
+        {props.file.page_count === null ? "Sivumäärä ei tiedossa" : pageCount(props.file.page_count)}
         {saving && " · Tallennetaan…"}
       </p>
 

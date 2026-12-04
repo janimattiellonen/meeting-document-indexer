@@ -47,6 +47,10 @@ export function fileCount(count: number): string {
   return count === 1 ? "1 tiedosto" : `${count} tiedostoa`;
 }
 
+export function pageCount(count: number): string {
+  return count === 1 ? "1 sivu" : `${count} sivua`;
+}
+
 export function problemMessage(problem: UploadProblem): string {
   return PROBLEMS[problem];
 }

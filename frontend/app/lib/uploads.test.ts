@@ -9,6 +9,7 @@ import {
   fileCount,
   fileStatus,
   isBatchId,
+  pageCount,
   parseFileChanges,
   statusSummary,
   uploadErrorMessage,
@@ -83,6 +84,13 @@ describe("fileCount", () => {
     expect(fileCount(1)).toBe("1 tiedosto");
     expect(fileCount(0)).toBe("0 tiedostoa");
     expect(fileCount(3)).toBe("3 tiedostoa");
+  });
+});
+
+describe("pageCount", () => {
+  it("uses the singular for one page", () => {
+    expect(pageCount(1)).toBe("1 sivu");
+    expect(pageCount(15)).toBe("15 sivua");
   });
 });
 
