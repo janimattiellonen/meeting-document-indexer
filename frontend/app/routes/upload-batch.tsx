@@ -1,10 +1,11 @@
 import { type KeyboardEvent, type ReactNode, useState } from "react";
-import { Form, Link, redirect, useFetcher } from "react-router";
+import { Form, Link, redirect, useFetcher, useFetchers, useNavigation } from "react-router";
 
-import { api, type Batch, type BatchFile, orThrow, stagedPdfUrl, type UploadWarning } from "~/api/client";
+import { api, type Batch, type BatchFile, orThrow, type UploadWarning, uploadPdfUrl } from "~/api/client";
 import { formatDateTime } from "~/lib/format";
 import {
   changeErrorMessage,
+  confirmErrorMessage,
   FILE_STATUSES,
   type FileStatus,
   fieldHint,
@@ -14,6 +15,7 @@ import {
   pageCount,
   parseFileChanges,
   problemMessage,
+  saveBlocker,
   statusSummary,
   UPLOAD_KINDS,
   warningMessage,
@@ -36,11 +38,17 @@ export async function clientLoader({ params }: Route.ClientLoaderArgs) {
   return { batch: orThrow(response) };
 }
 
-// The file forms and the discard button post here. The loader then reloads the whole batch, because a
-// change to one file can change another's warnings or suggested number.
+// The file forms and the save and discard buttons post here. The loader then reloads the whole batch, because
+// a change to one file can change another's warnings or suggested number.
 export async function clientAction({ params, request }: Route.ClientActionArgs) {
   const formData = await request.formData();
   const intent = formData.get("intent");
+  if (intent === "confirm") {
+    const { response, error } = await api.POST("/api/uploads/{batch_id}/confirm", {
+      params: { path: { batch_id: params.batchId } },
+    });
+    return response.ok ? null : { error: confirmErrorMessage(response.status, error) };
+  }
   if (intent === "discard") {
     const { response } = await api.DELETE("/api/uploads/{batch_id}", {
       params: { path: { batch_id: params.batchId } },
@@ -80,7 +88,8 @@ function BatchPage(props: BatchPageProps) {
   const files = props.batch.files;
   // The first file until one is chosen, and again when the chosen one is removed.
   const selected = files.find((file) => file.id === selectedId) ?? files.at(0);
-  const editable = props.batch.confirmed_at === null;
+  const confirmedAt = props.batch.confirmed_at;
+  const editable = confirmedAt === null;
 
   return (
     <div className="space-y-6">
@@ -93,15 +102,26 @@ function BatchPage(props: BatchPageProps) {
             Lisäys {formatDateTime(props.batch.created_at)}
           </h1>
           <p className="mt-1 text-stone-600 dark:text-stone-400">
-            {[fileCount(files.length), statusSummary(files)].filter(Boolean).join(" · ")}
+            {[fileCount(files.length), statusSummary(files, !editable)].filter(Boolean).join(" · ")}
           </p>
-          {editable && (
+          {confirmedAt === null ? (
             <p className="mt-1 text-sm text-stone-500">
-              Tallennus ja indeksointi eivät ole vielä käytössä: tiedostot odottavat tässä esikatselussa.
+              {saveBlocker(files) ??
+                "Valmiit tiedostot tallennetaan pöytäkirjakansioon. Ohitettavia ei tallenneta."}
+            </p>
+          ) : (
+            <p className="mt-1 text-sm text-stone-500">
+              Tallennettu {formatDateTime(confirmedAt)}. Tiedostot näkyvät haussa, kun ne on indeksoitu
+              komennolla <code className="text-stone-700 dark:text-stone-300">mi index</code>.
             </p>
           )}
         </div>
-        {editable && <DiscardButton />}
+        {editable && (
+          <div className="flex flex-wrap items-center gap-2">
+            <DiscardButton />
+            <SaveButton files={files} />
+          </div>
+        )}
       </header>
       {props.error && (
         <p role="alert" className="text-red-700 dark:text-red-400">
@@ -123,12 +143,37 @@ function BatchPage(props: BatchPageProps) {
               </li>
             ))}
           </ol>
-          <PdfPanel batchId={props.batch.id} file={selected} />
+          <PdfPanel batchId={props.batch.id} file={selected} gone={!editable && !selected.ready} />
         </div>
       ) : (
         <p className="text-stone-600 dark:text-stone-400">Lisäyksessä ei ole enää tiedostoja.</p>
       )}
     </div>
+  );
+}
+
+type SaveButtonProps = {
+  files: BatchFile[];
+};
+
+/** Disabled while a file needs fixing, and while a change is still being saved: it would be filed without it. */
+function SaveButton(props: SaveButtonProps) {
+  const navigation = useNavigation();
+  const changing = useFetchers().some((fetcher) => fetcher.state !== "idle");
+  const saving = navigation.formData?.get("intent") === "confirm";
+
+  return (
+    <Form method="post">
+      <button
+        type="submit"
+        name="intent"
+        value="confirm"
+        disabled={saveBlocker(props.files) !== null || changing || saving}
+        className="rounded-md bg-stone-900 px-4 py-1.5 text-sm font-medium text-white hover:bg-stone-700 disabled:opacity-50 dark:bg-stone-100 dark:text-stone-900 dark:hover:bg-stone-300"
+      >
+        {saving ? "Tallennetaan…" : "Tallenna"}
+      </button>
+    </Form>
   );
 }
 
@@ -220,7 +265,7 @@ function FileCard(props: FileCardProps) {
         >
           {props.file.original_name}
         </button>
-        <StatusBadge status={fileStatus(props.file)} />
+        <StatusBadge status={fileStatus(props.file, !props.editable)} />
       </div>
       <p className="mt-0.5 text-xs text-stone-500">
         {props.file.page_count === null ? "Sivumäärä ei tiedossa" : pageCount(props.file.page_count)}
@@ -308,7 +353,7 @@ function FileCard(props: FileCardProps) {
         <ul className="mt-3 space-y-1 text-sm text-amber-800 dark:text-amber-300">
           {props.file.warnings.map((warning) => (
             <li key={warning.code}>
-              <WarningNote warning={warning} onSelect={props.onSelect} />
+              <WarningNote warning={warning} confirmed={!props.editable} onSelect={props.onSelect} />
             </li>
           ))}
         </ul>
@@ -369,6 +414,7 @@ function Hint(props: HintProps) {
 
 type WarningNoteProps = {
   warning: UploadWarning;
+  confirmed: boolean;
   onSelect: (fileId: number) => void;
 };
 
@@ -380,7 +426,9 @@ function WarningNote(props: WarningNoteProps) {
 
   return (
     <>
-      {props.warning.skips && <span className="font-medium">Ohitetaan: </span>}
+      {props.warning.skips && (
+        <span className="font-medium">{props.confirmed ? "Ohitettu" : "Ohitetaan"}: </span>
+      )}
       {warningMessage(props.warning)}{" "}
       {meetingId != null && (
         <Link to={`/kokoukset/${meetingId}`} className="underline">
@@ -404,11 +452,20 @@ function WarningNote(props: WarningNoteProps) {
 type PdfPanelProps = {
   batchId: string;
   file: BatchFile;
+  // The batch is saved and the file was left out, so its uploaded copy has been deleted.
+  gone: boolean;
 };
 
 function PdfPanel(props: PdfPanelProps) {
-  const url = stagedPdfUrl(props.batchId, props.file.id);
+  const url = uploadPdfUrl(props.batchId, props.file.id);
 
+  if (props.gone) {
+    return (
+      <aside className="rounded-lg border border-stone-200 p-4 text-sm text-stone-600 lg:sticky lg:top-4 lg:self-start dark:border-stone-800 dark:text-stone-400">
+        Ohitettua tiedostoa ei tallennettu, joten sitä ei voi enää näyttää.
+      </aside>
+    );
+  }
   return (
     <aside className="space-y-2 lg:sticky lg:top-4 lg:self-start">
       <div className="flex items-baseline justify-between gap-2 text-sm">
@@ -444,4 +501,6 @@ const STATUS_STYLES: Record<FileStatus, string> = {
   ready: "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300",
   skipped: "bg-stone-200 text-stone-700 dark:bg-stone-800 dark:text-stone-300",
   fix: "bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-300",
+  saved: "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300",
+  not_saved: "bg-stone-200 text-stone-700 dark:bg-stone-800 dark:text-stone-300",
 };

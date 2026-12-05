@@ -34,8 +34,8 @@ export function documentUrl(documentId: number, page?: number | null): string {
   return page ? `${url}#page=${page}` : url;
 }
 
-/** An uploaded PDF, while it waits in the preview. */
-export function stagedPdfUrl(batchId: string, fileId: number): string {
+/** An uploaded PDF: the copy waiting in the preview, and once saved, the one in the documents folder. */
+export function uploadPdfUrl(batchId: string, fileId: number): string {
   return `/api/uploads/${batchId}/files/${fileId}/pdf`;
 }
 

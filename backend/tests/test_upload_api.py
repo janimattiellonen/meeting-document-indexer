@@ -14,7 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 from helpers import MODEL, PAGE_2, FakeAnalyzer, fake_meeting, write_pdf
 
-from meeting_indexer import batches
+from meeting_indexer import batches, db
 from meeting_indexer.api import create_app
 from meeting_indexer.batches import meeting_key
 from meeting_indexer.config import Settings
@@ -91,6 +91,20 @@ def index_board_meeting(
 
 def codes(file: dict) -> list[str]:
     return [w["code"] for w in file["warnings"]]
+
+
+def confirm(client: TestClient, batch: dict) -> dict:
+    response = client.post(f"/api/uploads/{batch['id']}/confirm")
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def files_under(root: Path) -> list[str]:
+    return (
+        sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file())
+        if root.exists()
+        else []
+    )
 
 
 def test_an_upload_is_staged_with_its_proposed_title_and_path(
@@ -379,11 +393,196 @@ def test_a_confirmed_batch_can_no_longer_be_changed(
     assert client.delete(f"/api/uploads/{batch['id']}").status_code == 409
 
 
+def test_confirming_files_the_ready_documents_and_leaves_out_the_duplicates(
+    client: TestClient, conn: psycopg.Connection, pdf, docs_root: Path, uploads_root: Path
+) -> None:
+    meeting_id, _ = index_board_meeting(conn, docs_root, "3/2026", date(2026, 4, 2))
+    new = pdf(BOARD_4, PAGE_2)
+    batch = upload(client, new, pdf("Esimerkkiseura ry\nHallituksen kokous 3/2026\nAika: 2.4.2026"))
+
+    confirmed = confirm(client, batch)
+
+    assert confirmed["confirmed_at"] is not None
+    filed, skipped = confirmed["files"]
+    assert (filed["ready"], filed["title"], filed["rel_path"], filed["warnings"]) == (
+        True,
+        "Hallituksen kokous 4/2026",
+        "2026/4-2026/4_2026 Pöytäkirja.pdf",
+        [],
+    )
+    assert (skipped["ready"], skipped["rel_path"], codes(skipped), skipped["warnings"][0]["meeting_id"]) == (
+        False,
+        None,
+        ["same_meeting"],
+        meeting_id,
+    )
+    assert files_under(docs_root) == ["2026/4-2026/4_2026 Pöytäkirja.pdf", "2026/hallitus-3-2026.pdf"]
+    assert (docs_root / filed["rel_path"]).read_bytes() == new
+    assert db.confirmed_meeting(conn, hashlib.sha256(new).hexdigest()) == db.ConfirmedMeeting(
+        "Hallituksen kokous 4/2026", "board", "4/2026", 2026, date(2026, 5, 12)
+    )
+    # Waiting for `mi index`, which lists it in `mi status` until then.
+    assert db.stored_states(conn)[filed["rel_path"]] == (None, "pending")
+    assert not (uploads_root / batch["id"]).exists()
+    # The page shows the filed copy; the file left out is gone.
+    url = f"/api/uploads/{batch['id']}/files"
+    assert client.get(f"{url}/{filed['id']}/pdf").content == new
+    assert client.get(f"{url}/{skipped['id']}/pdf").status_code == 404
+    assert client.get(f"/api/uploads/{batch['id']}").json() == confirmed
+    assert client.post(f"/api/uploads/{batch['id']}/confirm").status_code == 409
+
+
+def test_a_batch_with_a_file_to_fix_is_not_confirmed(
+    client: TestClient, conn: psycopg.Connection, pdf, docs_root: Path
+) -> None:
+    batch = upload(client, pdf(BOARD_4), pdf("", ""))
+
+    response = client.post(f"/api/uploads/{batch['id']}/confirm")
+
+    assert (response.status_code, response.json()["detail"]) == (
+        422,
+        {"reason": "not_ready", "file_ids": [batch["files"][1]["id"]]},
+    )
+    assert files_under(docs_root) == []
+    assert client.get(f"/api/uploads/{batch['id']}").json()["confirmed_at"] is None
+    assert conn.execute("SELECT count(*) FROM confirmed_meetings").fetchone() == (0,)
+    # Removed from the batch, the scan no longer holds the others back.
+    client.delete(f"/api/uploads/{batch['id']}/files/{batch['files'][1]['id']}")
+    assert [f["ready"] for f in confirm(client, batch)["files"]] == [True]
+
+
+def test_a_file_filed_from_another_batch_meanwhile_is_left_out(
+    client: TestClient, pdf, docs_root: Path
+) -> None:
+    content = pdf(BOARD_4)
+    first, second = upload(client, content), upload(client, content)
+
+    confirm(client, first)
+    [file] = confirm(client, second)["files"]
+
+    assert (file["ready"], codes(file), file["warnings"][0]["meeting_id"]) == (False, ["same_file"], None)
+    assert files_under(docs_root) == ["2026/4-2026/4_2026 Pöytäkirja.pdf"]
+
+
+def test_a_file_that_appears_at_the_target_path_is_never_replaced(
+    client: TestClient, pdf, docs_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    batch = upload(client, pdf("Syyskokouksen pöytäkirja 7.11.2026"))
+    target = docs_root / batch["files"][0]["rel_path"]
+    check = batches._check
+    written: list[bytes] = []
+
+    def appears_after_the_check(*args: object) -> list[batches.BatchFile]:
+        checked = check(*args)  # pyright: ignore[reportArgumentType]
+        written.append(write_pdf(target, ["Toinen tiedosto"]).read_bytes())
+        return checked
+
+    monkeypatch.setattr(batches, "_check", appears_after_the_check)
+
+    [file] = confirm(client, batch)["files"]
+
+    assert (file["ready"], codes(file)) == (False, ["path_exists"])
+    assert target.read_bytes() == written[0]
+
+
+def test_a_failed_confirmation_leaves_nothing_filed(
+    client: TestClient,
+    conn: psycopg.Connection,
+    pdf,
+    docs_root: Path,
+    uploads_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    batch = upload(client, pdf(BOARD_4), pdf("Syyskokouksen pöytäkirja 7.11.2026"))
+    record = batches._record
+    calls = []
+
+    def fails_on_the_second(*args: object) -> None:
+        calls.append(args)
+        if len(calls) == 2:
+            raise RuntimeError("the database went away")
+        record(*args)  # pyright: ignore[reportArgumentType]
+
+    monkeypatch.setattr(batches, "_record", fails_on_the_second)
+
+    with pytest.raises(RuntimeError):
+        client.post(f"/api/uploads/{batch['id']}/confirm")
+
+    # `mi index` would index a file left behind without its confirmed values.
+    assert files_under(docs_root / "2026") == []
+    assert conn.execute("SELECT count(*) FROM confirmed_meetings").fetchone() == (0,)
+    assert client.get(f"/api/uploads/{batch['id']}").json()["confirmed_at"] is None
+    assert len(list((uploads_root / batch["id"]).iterdir())) == 2
+
+
+def test_a_batch_with_a_missing_staged_file_is_not_confirmed(
+    client: TestClient, conn: psycopg.Connection, pdf, docs_root: Path, uploads_root: Path
+) -> None:
+    batch = upload(client, pdf(BOARD_4), pdf("Syyskokouksen pöytäkirja 7.11.2026"))
+    lost = batch["files"][1]
+    (uploads_root / batch["id"] / f"{lost['id']}.pdf").unlink()
+
+    response = client.post(f"/api/uploads/{batch['id']}/confirm")
+
+    assert (response.status_code, response.json()["detail"]) == (
+        409,
+        {"reason": "staged_file_missing", "file_ids": [lost["id"]]},
+    )
+    assert files_under(docs_root) == []
+    assert conn.execute("SELECT count(*) FROM confirmed_meetings").fetchone() == (0,)
+    assert client.get(f"/api/uploads/{batch['id']}").json()["confirmed_at"] is None
+    # Removing the broken file lets the rest be confirmed.
+    client.delete(f"/api/uploads/{batch['id']}/files/{lost['id']}")
+    assert len(confirm(client, batch)["files"]) == 1
+
+
+@pytest.mark.parametrize("read", [None, "ei päivämäärää"])
+def test_a_date_the_model_did_not_read_is_not_a_different_date(
+    client: TestClient, conn: psycopg.Connection, pdf, docs_root: Path, read: str | None
+) -> None:
+    batch = upload(client, pdf(BOARD_4, PAGE_2))
+    path = docs_root / confirm(client, batch)["files"][0]["rel_path"]
+
+    result = index_file(conn, path, docs_root, FakeAnalyzer(fake_meeting(date=read)), MODEL)
+
+    assert result.status == "indexed"
+    assert not [w for w in result.warnings if "the model read the date" in w]
+
+
+def test_indexing_uses_the_values_confirmed_at_upload(
+    client: TestClient, conn: psycopg.Connection, pdf, docs_root: Path
+) -> None:
+    batch = upload(client, pdf(BOARD_4, PAGE_2))
+    change(client, batch, batch["files"][0], number="5/2026")  # the number was misprinted
+    path = docs_root / confirm(client, batch)["files"][0]["rel_path"]
+    analyzer = FakeAnalyzer(fake_meeting(title="Hallituksen kokous 4/2026", date="2026-05-13"))
+
+    result = index_file(conn, path, docs_root, analyzer, MODEL)
+
+    meeting = db.load_meeting(conn, "2026/5-2026/5_2026 Pöytäkirja.pdf")
+    assert meeting is not None
+    confirmed = (
+        meeting.title,
+        meeting.meeting_type,
+        meeting.meeting_number,
+        meeting.term_year,
+        meeting.meeting_date,
+    )
+    assert confirmed == ("Hallituksen kokous 5/2026", "board", "5/2026", 2026, date(2026, 5, 12))
+    assert "the model read the date as '2026-05-13'; confirmed at upload: 2026-05-12" in result.warnings
+    # Re-extraction keeps them, and `mi refresh` doesn't reclassify the meeting from its text.
+    index_file(conn, path, docs_root, analyzer, MODEL, force=True)
+    meeting = db.load_meeting(conn, "2026/5-2026/5_2026 Pöytäkirja.pdf")
+    assert meeting is not None and meeting.meeting_number == "5/2026"
+    assert db.stored_meetings(conn) == []
+
+
 def test_unknown_batches_and_files_are_404(client: TestClient, pdf) -> None:
     batch = upload(client, pdf(BOARD_4))
     other = upload(client, pdf(BOARD_4))
 
     assert client.get(f"/api/uploads/{uuid4()}").status_code == 404
+    assert client.post(f"/api/uploads/{uuid4()}/confirm").status_code == 404
     assert client.get("/api/uploads/not-a-batch").status_code == 422
     # A file is only reachable through its own batch.
     assert client.get(f"/api/uploads/{other['id']}/files/{batch['files'][0]['id']}/pdf").status_code == 404

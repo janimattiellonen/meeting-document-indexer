@@ -103,7 +103,7 @@ function RecentBatches(props: RecentBatchesProps) {
               <span className="font-medium">{formatDateTime(batch.created_at)}</span>
               <span className="text-sm text-stone-500">
                 {fileCount(batch.file_count)} ·{" "}
-                {batch.confirmed_at ? `vahvistettu ${formatDateTime(batch.confirmed_at)}` : "esikatselussa"}
+                {batch.confirmed_at ? `tallennettu ${formatDateTime(batch.confirmed_at)}` : "esikatselussa"}
               </span>
             </Link>
           </li>

@@ -457,7 +457,7 @@
     "/api/uploads/{batch_id}": {
       "get": {
         "summary": "Upload Batch",
-        "description": "The batch's files with their fields, titles, paths, problems and warnings.",
+        "description": "The batch's files with their fields, titles, paths, problems and warnings. Once confirmed, where each\nfile was filed, or the warnings that left it out.",
         "operationId": "upload_batch_api_uploads__batch_id__get",
         "parameters": [
           {
@@ -529,9 +529,9 @@
     },
     "/api/uploads/{batch_id}/files/{file_id}/pdf": {
       "get": {
-        "summary": "Staged Pdf",
-        "description": "The uploaded PDF, for the preview, while it's in the holding folder.",
-        "operationId": "staged_pdf_api_uploads__batch_id__files__file_id__pdf_get",
+        "summary": "Upload Pdf",
+        "description": "The uploaded PDF: the staged copy in preview, the filed one once confirmed. 404 for a file left out.",
+        "operationId": "upload_pdf_api_uploads__batch_id__files__file_id__pdf_get",
         "parameters": [
           {
             "name": "batch_id",
@@ -656,6 +656,47 @@
         "responses": {
           "204": {
             "description": "Successful Response"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/uploads/{batch_id}/confirm": {
+      "post": {
+        "summary": "Confirm Upload Batch",
+        "description": "File the ready documents under DOCS_ROOT and store their confirmed values. Duplicates are left out.\n\nThe filed documents are registered as pending, for `mi index`. 409 if the batch has been confirmed, and\n422 while a file that isn't left out needs fixing; nothing is filed then.",
+        "operationId": "confirm_upload_batch_api_uploads__batch_id__confirm_post",
+        "parameters": [
+          {
+            "name": "batch_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Batch Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Batch"
+                }
+              }
+            }
           },
           "422": {
             "description": "Validation Error",

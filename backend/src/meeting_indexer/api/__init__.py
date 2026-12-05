@@ -178,14 +178,16 @@ def upload_batches(conn: Conn) -> list[batches.BatchSummary]:
 
 @router.get("/uploads/{batch_id}")
 def upload_batch(request: Request, conn: Conn, batch_id: UUID) -> batches.Batch:
-    """The batch's files with their fields, titles, paths, problems and warnings."""
+    """The batch's files with their fields, titles, paths, problems and warnings. Once confirmed, where each
+    file was filed, or the warnings that left it out."""
     return _batch(request, conn, batch_id)
 
 
 @router.get("/uploads/{batch_id}/files/{file_id}/pdf", response_class=FileResponse)
-def staged_pdf(request: Request, conn: Conn, batch_id: UUID, file_id: int) -> FileResponse:
-    """The uploaded PDF, for the preview, while it's in the holding folder."""
-    found = batches.staged_file(conn, request.app.state.uploads_root, batch_id, file_id)
+def upload_pdf(request: Request, conn: Conn, batch_id: UUID, file_id: int) -> FileResponse:
+    """The uploaded PDF: the staged copy in preview, the filed one once confirmed. 404 for a file left out."""
+    state = request.app.state
+    found = batches.file_pdf(conn, state.uploads_root, state.docs_root, batch_id, file_id)
     if found is None:
         raise HTTPException(404, "file not found")
     path, name = found
@@ -210,6 +212,27 @@ def remove_upload_file(request: Request, conn: Conn, batch_id: UUID, file_id: in
         found = batches.remove_file(conn, request.app.state.uploads_root, batch_id, file_id)
     if not found:
         raise HTTPException(404, "file not found")
+
+
+@router.post("/uploads/{batch_id}/confirm")
+def confirm_upload_batch(request: Request, conn: Conn, batch_id: UUID) -> batches.Batch:
+    """File the ready documents under DOCS_ROOT and store their confirmed values. Duplicates are left out.
+
+    The filed documents are registered as pending, for `mi index`. 409 if the batch has been confirmed, and
+    422 while a file that isn't left out needs fixing, and 409 (with the file ids) while a staged copy is
+    missing; nothing is filed then.
+    """
+    state = request.app.state
+    with _unless_confirmed():
+        try:
+            found = batches.confirm_batch(conn, state.uploads_root, state.docs_root, batch_id, date.today())
+        except batches.NotReady as e:
+            raise HTTPException(422, {"reason": "not_ready", "file_ids": e.file_ids}) from None
+        except batches.StagedFileMissing as e:
+            raise HTTPException(409, {"reason": "staged_file_missing", "file_ids": e.file_ids}) from None
+    if not found:
+        raise HTTPException(404, "batch not found")
+    return _batch(request, conn, batch_id)
 
 
 @router.delete("/uploads/{batch_id}", status_code=204)

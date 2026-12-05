@@ -10,16 +10,24 @@ export const UPLOAD_KINDS: Record<UploadKind, string> = {
   extraordinary: "Ylimääräinen yhdistyksen kokous",
 };
 
-/** What happens to a file at confirmation. A skipped file doesn't need fixing: it's left out either way. */
-export type FileStatus = "ready" | "skipped" | "fix";
+/**
+ * In preview, what happens to a file when the batch is saved: a skipped file doesn't need fixing, because it's
+ * left out either way. Once saved, what happened to it: "saved" or "not_saved".
+ */
+export type FileStatus = "ready" | "skipped" | "fix" | "saved" | "not_saved";
 
 export const FILE_STATUSES: Record<FileStatus, string> = {
   ready: "Valmis",
   skipped: "Ohitetaan",
   fix: "Korjattavaa",
+  saved: "Tallennettu",
+  not_saved: "Ohitettu",
 };
 
-export function fileStatus(file: BatchFile): FileStatus {
+export function fileStatus(file: BatchFile, confirmed: boolean): FileStatus {
+  if (confirmed) {
+    return file.ready ? "saved" : "not_saved";
+  }
   if (file.warnings.some((warning) => warning.skips)) {
     return "skipped";
   }
@@ -27,20 +35,34 @@ export function fileStatus(file: BatchFile): FileStatus {
 }
 
 /** "valmiina 2 · ohitetaan 1": how many files are in each status, leaving out the empty ones. */
-export function statusSummary(files: BatchFile[]): string {
-  const counts: Record<FileStatus, number> = { ready: 0, skipped: 0, fix: 0 };
+export function statusSummary(files: BatchFile[], confirmed: boolean): string {
+  const counts: Record<FileStatus, number> = { ready: 0, skipped: 0, fix: 0, saved: 0, not_saved: 0 };
   for (const file of files) {
-    counts[fileStatus(file)] += 1;
+    counts[fileStatus(file, confirmed)] += 1;
   }
   const parts: [string, number][] = [
     ["valmiina", counts.ready],
     ["ohitetaan", counts.skipped],
     ["korjattavaa", counts.fix],
+    ["tallennettu", counts.saved],
+    ["ohitettu", counts.not_saved],
   ];
   return parts
     .filter(([, count]) => count > 0)
     .map(([label, count]) => `${label} ${count}`)
     .join(" · ");
+}
+
+/** Why the batch can't be saved yet; null when it can. */
+export function saveBlocker(files: BatchFile[]): string | null {
+  const statuses = files.map((file) => fileStatus(file, false));
+  if (statuses.includes("fix")) {
+    return "Korjaa tai poista korjattavat tiedostot ennen tallentamista.";
+  }
+  if (!statuses.includes("ready")) {
+    return "Lisäyksessä ei ole tallennettavia tiedostoja.";
+  }
+  return null;
 }
 
 export function fileCount(count: number): string {
@@ -128,12 +150,29 @@ export function uploadErrorMessage(status: number, error: unknown): string {
   return `Tiedostojen lähetys ei onnistunut (virhe ${status}).`;
 }
 
+/** Why the confirmation failed. A 409 is either a batch already saved or a file that has lost its staged copy. */
+export function confirmErrorMessage(status: number, error?: unknown): string {
+  if (status === 409 && hasReason(error, "staged_file_missing")) {
+    return "Joidenkin tiedostojen esikatselukopio puuttuu. Poista ne ja tallenna uudelleen.";
+  }
+  switch (status) {
+    case 404:
+      return "Lisäystä ei enää ole.";
+    case 409:
+      return "Lisäys on jo tallennettu.";
+    case 422:
+      return "Kaikkia tiedostoja ei voi vielä tallentaa. Korjaa tai poista korjattavat tiedostot.";
+    default:
+      return `Tallennus ei onnistunut (virhe ${status}).`;
+  }
+}
+
 export function changeErrorMessage(status: number): string {
   switch (status) {
     case 404:
       return "Tiedostoa tai lisäystä ei enää ole.";
     case 409:
-      return "Lisäys on jo vahvistettu, joten sitä ei voi enää muuttaa.";
+      return "Lisäys on jo tallennettu, joten sitä ei voi enää muuttaa.";
     case 422:
       return "Palvelin ei hyväksynyt arvoa.";
     default:
@@ -162,6 +201,18 @@ const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 function isUploadKind(value: string): value is UploadKind {
   // hasOwn, not `in`: "toString" is in every object.
   return Object.hasOwn(UPLOAD_KINDS, value);
+}
+
+function hasReason(error: unknown, reason: string): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "detail" in error &&
+    typeof error.detail === "object" &&
+    error.detail !== null &&
+    "reason" in error.detail &&
+    error.detail.reason === reason
+  );
 }
 
 function isRejectedUpload(error: unknown): error is RejectedUpload {

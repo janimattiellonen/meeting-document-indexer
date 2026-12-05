@@ -162,10 +162,13 @@ Open **http://127.0.0.1:5180**. The dev server forwards `/api` to the API.
 - **A meeting:** attendance, summary and agenda items with decisions, next to the original PDF.
   Coming from a search result, it opens at the agenda item and at its page in the PDF.
 - **Lisää pöytäkirjoja (add minutes):** upload one or more PDFs. Each file's kind, date and number are
-  read from its first page, and the page proposes a title and a path under `data/documents/`. Check
-  them next to the PDF and correct them. Copies of minutes already in the index are marked as skipped.
-  Saving the files and indexing them isn't built yet, so for now add minutes as described in
-  [Indexing documents](#indexing-documents).
+  read from its first page, or from the page after an e-signing cover page. The page proposes a title
+  and a path under `data/documents/`. Check them next to the PDF and correct them. Copies of minutes
+  already in the index are marked as skipped.
+  - **Tallenna (save)** copies the files into `data/documents/` under those paths. It never replaces
+    an existing file.
+  - **Indexing** isn't started from the app yet: run `mi index` afterwards. It uses the title, type,
+    number and date you checked, not the model's.
 
 The extracted data can contain mistakes. The original document is always the source.
 
@@ -183,7 +186,7 @@ Run the `mi` commands from `backend/`, as `uv run mi …`. Add `-v` for detailed
 | `mi reindex <paths…>` | Re-extracts documents even if they haven't changed. `--time-limit N` |
 | `mi show <file>` | Prints what was extracted from a document |
 | `mi eval` | Measures extraction accuracy against hand-checked files in `data/eval/`. `--init <file>` writes a draft to correct |
-| `mi refresh` | Recomputes meeting types, numbers and term years from the stored text, and merges names spelled differently. No LLM. Needed once after upgrading |
+| `mi refresh` | Recomputes meeting types, numbers and term years from the stored text, and merges names spelled differently. No LLM. Needed once after upgrading. Minutes saved from the web app keep the values checked there |
 | `mi board <year>` | The board of a year |
 | `mi people list [name]` | People, with their meetings and board years |
 | `mi people suggest` | Pairs that may be the same person: initials, first names alone, similar spellings |
@@ -236,7 +239,7 @@ These are planned in [`docs/PLAN.md`](docs/PLAN.md):
 - the board as elected at the general meetings (the board pages use attendance);
 - answers to questions, with links to the source documents;
 - OCR for scanned documents;
-- saving uploaded minutes into the documents folder and indexing them from the app;
+- indexing saved minutes from the app (for now, run `mi index` after saving them);
 - serving the built web app together with the API, and database backups.
 
 ## Troubleshooting

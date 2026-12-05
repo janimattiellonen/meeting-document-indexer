@@ -1,14 +1,15 @@
 """Upload batches: PDFs uploaded together, held in UPLOADS_ROOT and checked in a preview before they are
 filed. See docs/PLAN.md §12.
 
-Only the fields are stored. Every read recomputes the title, the path, the problems and the warnings from
-them, so a change in the preview shows at once, and so does a meeting indexed meanwhile.
+In preview only the fields are stored. Every read recomputes the title, the path, the problems and the
+warnings from them, so a change in the preview shows at once, and so does a meeting indexed meanwhile. A
+confirmed batch shows what became of each file: where it was filed, or the warnings that left it out.
 """
 
 import hashlib
 import logging
 import shutil
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, BinaryIO, Literal
@@ -18,15 +19,16 @@ import psycopg
 import pymupdf
 from psycopg.types.json import Jsonb
 
+from meeting_indexer import db
 from meeting_indexer.limits import run_with_time_limit
+from meeting_indexer.normalize import OPENING_PAGES, minutes_page
 from meeting_indexer.uploads import (
-    OPENING_PAGES,
+    Filing,
     Problem,
     Proposal,
     UploadKind,
     detect,
     filing,
-    minutes_start,
     parse_number,
     problems,
     suggest_number,
@@ -38,6 +40,8 @@ MAX_FILE_BYTES = 50 * 1024 * 1024
 PDF_SIGNATURE = b"%PDF-"
 # Reading the opening pages takes well under a second, but a malformed PDF can hang PyMuPDF.
 READ_SECONDS = 30
+# Held while a batch is confirmed, so that two batches with the same file or meeting can't both file it.
+CONFIRM_LOCK = "upload confirmation"
 
 WarningCode = Literal[
     "same_file",  # the file has been uploaded or indexed before
@@ -71,10 +75,12 @@ class BatchFile:
     detected: Proposal  # as read from the file
     number_suggested: bool  # fields.number is the proposed next number, not read from the file or typed
     title: str | None  # None while the file has problems
-    rel_path: str | None
+    rel_path: str | None  # in preview, where it would be filed; once confirmed, where it was filed
     problems: list[Problem]
+    # Once confirmed, only the warnings that left the file out, as they were at confirmation.
     warnings: list[UploadWarning]
-    ready: bool  # filed at confirmation: it has no problems and no warning leaves it out
+    # In preview: will be filed, with no problems and no warning that skips it. Once confirmed: was filed.
+    ready: bool
 
 
 @dataclass
@@ -112,6 +118,22 @@ class BatchConfirmed(Exception):
     """A change to a batch that has already been confirmed."""
 
 
+class NotReady(Exception):
+    """A confirmation while files that aren't left out still need fixing. Nothing is filed then."""
+
+    def __init__(self, file_ids: list[int]) -> None:
+        super().__init__(f"files {file_ids} need fixing")
+        self.file_ids = file_ids
+
+
+class StagedFileMissing(Exception):
+    """A file to be filed has no staged copy any more. Nothing is filed then."""
+
+    def __init__(self, file_ids: list[int]) -> None:
+        super().__init__(f"the staged files of {file_ids} are missing")
+        self.file_ids = file_ids
+
+
 def staged_path(uploads_root: Path, batch_id: UUID, file_id: int) -> Path:
     return uploads_root / str(batch_id) / f"{file_id}.pdf"
 
@@ -139,7 +161,7 @@ def create_batch(conn: psycopg.Connection, uploads_root: Path, incoming: list[In
         with conn.transaction():
             conn.execute("INSERT INTO upload_batches (id) VALUES (%s)", (batch_id,))
             for (path, item), digest, (pages, page_count) in zip(staged, hashes, read, strict=True):
-                detected = detect(minutes_start(pages), today)
+                detected = detect(minutes_page(pages), today)
                 suggestion = suggest_number(detected, taken)
                 fields = replace(detected, number=suggestion) if suggestion else detected
                 file_id = _insert_file(conn, batch_id, item.name, digest, page_count, detected, fields)
@@ -171,19 +193,10 @@ def load_batch(conn: psycopg.Connection, batch_id: UUID, docs_root: Path, today:
     ).fetchone()
     if row is None:
         return None
-    rows = conn.execute(
-        """
-        SELECT id, original_name, sha256, page_count, kind, meeting_date, meeting_number, organizing,
-               number_suggested, detected
-        FROM upload_files WHERE batch_id = %s ORDER BY id
-        """,
-        (batch_id,),
-    ).fetchall()
-    stored = [
-        _Stored(file_id, name, digest, pages, Proposal(*fields), _from_json(detected), suggested)
-        for file_id, name, digest, pages, *fields, suggested, detected in rows
-    ]
-    return Batch(batch_id, *row, files=_check(conn, batch_id, stored, docs_root, today))
+    created_at, confirmed_at = row
+    stored = _stored_files(conn, batch_id)
+    files = _outcomes(stored, today) if confirmed_at else _check(conn, batch_id, stored, docs_root, today)
+    return Batch(batch_id, created_at, confirmed_at, files)
 
 
 def list_batches(conn: psycopg.Connection, limit: int = 50) -> list[BatchSummary]:
@@ -197,6 +210,61 @@ def list_batches(conn: psycopg.Connection, limit: int = 50) -> list[BatchSummary
         (limit,),
     ).fetchall()
     return [BatchSummary(*row) for row in rows]
+
+
+def confirm_batch(
+    conn: psycopg.Connection, uploads_root: Path, docs_root: Path, batch_id: UUID, today: date
+) -> bool:
+    """File the batch's ready documents under docs_root and store their confirmed values. False if there's no
+    such batch.
+
+    The checks run once more first, so a file indexed or filed by another batch meanwhile is left out. A file
+    is written only where nothing is yet, and left out with a warning if something has appeared there. Each
+    filed document is registered as pending for `mi index`, and the staged copies are deleted. Raises
+    BatchConfirmed, NotReady while a file that isn't left out needs fixing, and StagedFileMissing while a file
+    to be filed has lost its staged copy.
+    """
+    created: list[Path] = []
+    try:
+        with conn.transaction():
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (CONFIRM_LOCK,))
+            if not _lock_unconfirmed(conn, batch_id):
+                return False
+            stored = _stored_files(conn, batch_id)
+            checked = _check(conn, batch_id, stored, docs_root, today)
+            if unfixed := [f.id for f in checked if not f.ready and not any(w.skips for w in f.warnings)]:
+                raise NotReady(unfixed)
+            if lost := [
+                f.id
+                for f, result in zip(stored, checked, strict=True)
+                if result.ready and not staged_path(uploads_root, batch_id, f.id).is_file()
+            ]:
+                raise StagedFileMissing(lost)
+            for f, result in zip(stored, checked, strict=True):
+                skipped = [w for w in result.warnings if w.skips]
+                filed = filing(f.fields, today) if result.ready else None
+                if filed and not _file(
+                    staged_path(uploads_root, batch_id, f.id), docs_root / filed.rel_path, created
+                ):
+                    filed, skipped = None, [UploadWarning("path_exists", True)]
+                if filed:
+                    _record(conn, f, filed)
+                conn.execute(
+                    "UPDATE upload_files SET rel_path = %s, skipped = %s WHERE id = %s",
+                    (
+                        filed.rel_path if filed else None,
+                        Jsonb([_warning_to_json(w) for w in skipped]) if skipped else None,
+                        f.id,
+                    ),
+                )
+            conn.execute("UPDATE upload_batches SET confirmed_at = now() WHERE id = %s", (batch_id,))
+    except BaseException:
+        # Nothing was recorded, so no file may stay: `mi index` would index it without the confirmed values.
+        for path in created:
+            path.unlink(missing_ok=True)
+        raise
+    shutil.rmtree(uploads_root / str(batch_id), ignore_errors=True)
+    return True
 
 
 def update_file(conn: psycopg.Connection, batch_id: UUID, file_id: int, changes: dict[str, Any]) -> bool:
@@ -267,15 +335,25 @@ def discard_batch(conn: psycopg.Connection, uploads_root: Path, batch_id: UUID) 
     return True
 
 
-def staged_file(
-    conn: psycopg.Connection, uploads_root: Path, batch_id: UUID, file_id: int
+def file_pdf(
+    conn: psycopg.Connection, uploads_root: Path, docs_root: Path, batch_id: UUID, file_id: int
 ) -> tuple[Path, str] | None:
-    """The staged PDF of a file of the batch, with its name as uploaded, if it's still there."""
+    """The PDF of a file of the batch, with its name as uploaded: the staged copy in preview, the filed one
+    once confirmed. None if it's gone, as a file left out at confirmation is."""
     row = conn.execute(
-        "SELECT original_name FROM upload_files WHERE id = %s AND batch_id = %s", (file_id, batch_id)
+        "SELECT original_name, rel_path FROM upload_files WHERE id = %s AND batch_id = %s",
+        (file_id, batch_id),
     ).fetchone()
-    path = staged_path(uploads_root, batch_id, file_id).resolve()
-    return (path, row[0]) if row and path.is_relative_to(uploads_root) and path.is_file() else None
+    if row is None:
+        return None
+    name, rel_path = row
+    root, path = (
+        (docs_root, docs_root / rel_path)
+        if rel_path
+        else (uploads_root, staged_path(uploads_root, batch_id, file_id))
+    )
+    path = path.resolve()
+    return (path, name) if path.is_relative_to(root) and path.is_file() else None
 
 
 def meeting_key(meeting_type: str, number: str | None, day: date | None) -> MeetingKey | None:
@@ -306,6 +384,89 @@ class _Stored:
     fields: Proposal
     detected: Proposal
     number_suggested: bool
+    rel_path: str | None  # where it was filed, once confirmed
+    skipped: list[UploadWarning]  # what left it out, once confirmed
+
+
+def _stored_files(conn: psycopg.Connection, batch_id: UUID) -> list[_Stored]:
+    rows = conn.execute(
+        """
+        SELECT id, original_name, sha256, page_count, kind, meeting_date, meeting_number, organizing,
+               number_suggested, detected, rel_path, skipped
+        FROM upload_files WHERE batch_id = %s ORDER BY id
+        """,
+        (batch_id,),
+    ).fetchall()
+    return [
+        _Stored(
+            file_id,
+            name,
+            digest,
+            pages,
+            Proposal(*fields),
+            _from_json(detected),
+            suggested,
+            rel_path,
+            [_warning_from_json(w) for w in skipped or []],
+        )
+        for file_id, name, digest, pages, *fields, suggested, detected, rel_path, skipped in rows
+    ]
+
+
+def _outcomes(stored: list[_Stored], today: date) -> list[BatchFile]:
+    """The files of a confirmed batch: where each was filed, or the warnings that left it out."""
+    files = []
+    for f in stored:
+        found = problems(f.fields, today)
+        files.append(
+            BatchFile(
+                id=f.id,
+                original_name=f.original_name,
+                page_count=f.page_count,
+                fields=f.fields,
+                detected=f.detected,
+                number_suggested=f.number_suggested,
+                title=None if found else filing(f.fields, today).title,
+                rel_path=f.rel_path,
+                problems=found,
+                warnings=f.skipped,
+                ready=f.rel_path is not None,
+            )
+        )
+    return files
+
+
+def _file(staged: Path, target: Path, created: list[Path]) -> bool:
+    """Copy staged to target and add target to created. False if target exists: a file is never replaced."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        out = target.open("xb")
+    except FileExistsError:
+        return False
+    created.append(target)
+    with out, staged.open("rb") as source:
+        shutil.copyfileobj(source, out)
+    return True
+
+
+def _record(conn: psycopg.Connection, f: _Stored, filed: Filing) -> None:
+    """Store the confirmed values of a filed document and register it as pending."""
+    conn.execute(
+        """
+        INSERT INTO confirmed_meetings (sha256, title, meeting_type, meeting_number, term_year, meeting_date,
+                                        confirmed_at)
+        VALUES (%s, %s, %s, %s, %s, %s, now())
+        """,
+        (
+            f.sha256,
+            filed.title,
+            filed.meeting_type,
+            filed.meeting_number,
+            filed.term_year,
+            f.fields.meeting_date,
+        ),
+    )
+    db.register_pending(conn, [(filed.rel_path, "pdf")])
 
 
 def _check(
@@ -477,6 +638,21 @@ def _to_json(proposal: Proposal) -> dict[str, Any]:
         "number": proposal.number,
         "organizing": proposal.organizing,
     }
+
+
+def _warning_to_json(warning: UploadWarning) -> dict[str, Any]:
+    return {**asdict(warning), "batch_id": str(warning.batch_id) if warning.batch_id else None}
+
+
+def _warning_from_json(value: dict[str, Any]) -> UploadWarning:
+    batch_id = value.get("batch_id")
+    return UploadWarning(
+        value["code"],
+        value["skips"],
+        meeting_id=value.get("meeting_id"),
+        file_id=value.get("file_id"),
+        batch_id=UUID(batch_id) if batch_id else None,
+    )
 
 
 def _from_json(value: dict[str, Any]) -> Proposal:

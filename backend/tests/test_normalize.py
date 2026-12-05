@@ -10,12 +10,27 @@ from meeting_indexer.normalize import (
     clean_role,
     clean_title,
     meeting_date,
+    minutes_page,
+    minutes_start,
     parse_time,
     split_item_number,
     topic_pages,
 )
 
 TODAY = date(2026, 9, 23)
+
+# The cover page a signing service puts before e-signed minutes, laid out as the real one: the title comes
+# after the signers, outside the header, and the signing times aren't Finnish dates.
+SIGNING_COVER = (
+    "Signers:\nName\nThis document package contains:\n- Front page (this page)\n- The original document(s)\n"
+    "- The electronic signatures. These are not visible in the \n"
+    "document, but are electronically integrated.\nthe signed document follows on the next page >\n"
+    "This file is sealed with a digital signature.\n"
+    "The seal is a guarantee for the authenticity \nof the document.\nMethod\nDate\n"
+    "FTN (Mobiilivarmenne) \nFTN (Nordea)\nEsimerkki Puheenjohtaja \nEsimerkki Sihteeri\n"
+    "Syyskokouksen 2025 pöytäkirja ja liitteet\n2025-11-20 18:04:11 \n2025-11-21 07:15:52\n"
+)
+AUTUMN_MEETING = "ESIMERKKISEURA RY Pöytäkirja Yhdistyksen syyskokous Aika: 14.11.2025 klo 13:00"
 
 
 def test_valid_model_date_is_used() -> None:
@@ -192,3 +207,18 @@ def test_other_meetings_belong_to_the_year_of_their_date() -> None:
 
 def test_names_lose_stray_list_punctuation() -> None:
     assert clean_name(" Antti  Esimerkki, ") == "Antti Esimerkki"
+
+
+def test_the_minutes_start_after_a_signing_cover_page() -> None:
+    pages = [SIGNING_COVER, AUTUMN_MEETING, "2. Kokouksen avaus"]
+    assert (minutes_start(pages), minutes_page(pages)) == (1, AUTUMN_MEETING)
+
+
+def test_the_minutes_start_on_page_one_when_it_names_a_meeting_or_no_opening_page_does() -> None:
+    assert minutes_start([AUTUMN_MEETING, "Hallituksen kokous 4/2025"]) == 0
+    # A scan, or minutes whose header names no meeting: the fields are filled in by hand, as before.
+    assert minutes_start(["", ""]) == 0
+    assert minutes_start([SIGNING_COVER, "2. Kokouksen avaus"]) == 0
+    # A meeting named past the opening pages is in the minutes' text, not where they start.
+    assert minutes_start(["1. Avaus", "2. Talous", "3. Muut asiat", "Hallituksen kokous 5/2025"]) == 0
+    assert (minutes_start([]), minutes_page([])) == (0, "")
