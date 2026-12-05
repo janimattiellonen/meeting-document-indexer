@@ -4,7 +4,9 @@ All names and content are invented.
 """
 
 import hashlib
-from collections.abc import Iterator
+import threading
+import time
+from collections.abc import Callable, Iterator
 from datetime import date
 from pathlib import Path
 from uuid import uuid4
@@ -16,9 +18,10 @@ from helpers import MODEL, PAGE_2, FakeAnalyzer, fake_meeting, write_pdf
 
 from meeting_indexer import batches, db
 from meeting_indexer.api import create_app
+from meeting_indexer.background import IndexWorker
 from meeting_indexer.batches import meeting_key
 from meeting_indexer.config import Settings
-from meeting_indexer.indexer import index_file
+from meeting_indexer.indexer import Analysis, index_file, try_run_lock
 
 APP_HEADER = {"X-Meeting-Indexer": "1"}
 BOARD_4 = "Esimerkkiseura ry PÖYTÄKIRJA 4/2026\nHallituksen kokous\nAika: 12.5.2026 klo 18.00"
@@ -35,17 +38,31 @@ def uploads_root(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def client(
-    conn: psycopg.Connection, database_url: str, docs_root: Path, uploads_root: Path
-) -> Iterator[TestClient]:
-    """conn empties the tables after each test."""
-    settings = Settings(
+def settings(database_url: str, docs_root: Path, uploads_root: Path, tmp_path: Path) -> Settings:
+    return Settings(
         _env_file=None,  # pyright: ignore[reportCallIssue]
         database_url=database_url,
         docs_root=docs_root,
         uploads_root=uploads_root,
+        logs_root=tmp_path / "logs",
     )
-    with TestClient(create_app(settings), headers=APP_HEADER) as test_client:
+
+
+@pytest.fixture
+def analyzer() -> FakeAnalyzer:
+    return FakeAnalyzer()
+
+
+@pytest.fixture
+def worker(settings: Settings, analyzer: FakeAnalyzer) -> IndexWorker:
+    """A fake model, and Ollama and Voikko available. Not started: a test runs what's queued with run_next."""
+    return IndexWorker(settings, analyzer, lambda: True, lambda: True, lock_retry_seconds=0.05)
+
+
+@pytest.fixture
+def client(conn: psycopg.Connection, settings: Settings, worker: IndexWorker) -> Iterator[TestClient]:
+    """conn empties the tables after each test."""
+    with TestClient(create_app(settings, worker), headers=APP_HEADER) as test_client:
         yield test_client
 
 
@@ -97,6 +114,26 @@ def confirm(client: TestClient, batch: dict) -> dict:
     response = client.post(f"/api/uploads/{batch['id']}/confirm")
     assert response.status_code == 200, response.text
     return response.json()
+
+
+def reload(client: TestClient, batch: dict) -> dict:
+    response = client.get(f"/api/uploads/{batch['id']}")
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def statuses(batch: dict) -> list[str | None]:
+    """How far each file's indexing has got; None for a file left out."""
+    return [f["indexing"] and f["indexing"]["status"] for f in batch["files"]]
+
+
+def wait_for(condition: Callable[[], bool], seconds: float = 10) -> bool:
+    deadline = time.monotonic() + seconds
+    while not condition():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.02)
+    return True
 
 
 def files_under(root: Path) -> list[str]:
@@ -421,8 +458,13 @@ def test_confirming_files_the_ready_documents_and_leaves_out_the_duplicates(
     assert db.confirmed_meeting(conn, hashlib.sha256(new).hexdigest()) == db.ConfirmedMeeting(
         "Hallituksen kokous 4/2026", "board", "4/2026", 2026, date(2026, 5, 12)
     )
-    # Waiting for `mi index`, which lists it in `mi status` until then.
+    # Queued for indexing, and listed in `mi status` until it's indexed.
     assert db.stored_states(conn)[filed["rel_path"]] == (None, "pending")
+    assert (confirmed["indexing"], filed["indexing"]["status"], skipped["indexing"]) == (
+        {"state": "queued", "reason": None},
+        "waiting",
+        None,
+    )
     assert not (uploads_root / batch["id"]).exists()
     # The page shows the filed copy; the file left out is gone.
     url = f"/api/uploads/{batch['id']}/files"
@@ -583,6 +625,7 @@ def test_unknown_batches_and_files_are_404(client: TestClient, pdf) -> None:
 
     assert client.get(f"/api/uploads/{uuid4()}").status_code == 404
     assert client.post(f"/api/uploads/{uuid4()}/confirm").status_code == 404
+    assert client.post(f"/api/uploads/{uuid4()}/index").status_code == 404
     assert client.get("/api/uploads/not-a-batch").status_code == 422
     # A file is only reachable through its own batch.
     assert client.get(f"/api/uploads/{other['id']}/files/{batch['files'][0]['id']}/pdf").status_code == 404
@@ -590,6 +633,180 @@ def test_unknown_batches_and_files_are_404(client: TestClient, pdf) -> None:
         client.patch(f"/api/uploads/{other['id']}/files/{batch['files'][0]['id']}", json={}).status_code
         == 404
     )
+
+
+AUTUMN = "Syyskokouksen pöytäkirja 7.11.2026"
+
+
+def test_saving_queues_the_filed_documents_and_the_worker_indexes_them(
+    client: TestClient, conn: psycopg.Connection, worker: IndexWorker, pdf, settings: Settings
+) -> None:
+    # The last one is the same meeting as the first, so it's left out.
+    batch = upload(client, pdf(BOARD_4, PAGE_2), pdf(AUTUMN, PAGE_2), pdf(BOARD_4))
+
+    confirmed = confirm(client, batch)
+
+    assert confirmed["indexing"] == {"state": "queued", "reason": None}
+    assert statuses(confirmed) == ["waiting", "waiting", None]
+
+    assert worker.run_next()
+
+    done = reload(client, batch)
+    assert done["indexing"] == {"state": "done", "reason": None}
+    assert statuses(done) == ["indexed", "indexed", None]
+    board = done["files"][0]["indexing"]
+    assert (board["error"], board["seconds"] is not None) == (None, True)
+    title = conn.execute("SELECT title FROM meetings WHERE id = %s", (board["meeting_id"],)).fetchone()
+    assert title == ("Hallituksen kokous 4/2026",)  # the confirmed title, not the model's
+    [run_log] = settings.logs_root.glob("index-*.log")
+    logged = run_log.read_text(encoding="utf-8")
+    assert f"run started: upload {batch['id']}, 2 files" in logged
+    assert "[1/2] indexed 2026/4-2026/4_2026 Pöytäkirja.pdf" in logged
+    assert not worker.run_next()  # nothing else was queued
+
+
+def test_the_page_shows_the_file_being_indexed_and_those_waiting(
+    client: TestClient, conn: psycopg.Connection, worker: IndexWorker, pdf
+) -> None:
+    batch = upload(client, pdf(BOARD_4, PAGE_2), pdf(AUTUMN, PAGE_2))
+    confirm(client, batch)
+    seen: list[tuple[dict, bool]] = []
+
+    def watching(path: Path) -> Analysis:
+        seen.append((reload(client, batch), try_run_lock(conn)))
+        return FakeAnalyzer()(path)
+
+    worker.analyze = watching
+
+    worker.run_next()
+
+    (first, other_run_could_start), (second, _) = seen
+    assert first["indexing"]["state"] == "running"
+    assert statuses(first) == ["indexing", "waiting"]
+    assert first["files"][0]["indexing"]["seconds"] >= 0
+    assert statuses(second) == ["indexed", "indexing"]
+    assert other_run_could_start is False  # `mi index` refuses to start meanwhile
+
+
+def test_a_batch_waits_while_another_indexing_run_holds_the_lock(
+    client: TestClient, database_url: str, worker: IndexWorker, pdf
+) -> None:
+    batch = upload(client, pdf(BOARD_4, PAGE_2))
+    confirm(client, batch)
+
+    with psycopg.connect(database_url, autocommit=True) as other_run:
+        assert try_run_lock(other_run)  # `mi index` is running
+        running = threading.Thread(target=worker.run_next)
+        running.start()
+        assert wait_for(lambda: reload(client, batch)["indexing"]["state"] == "blocked")
+        assert statuses(reload(client, batch)) == ["waiting"]
+    # The other run ends, and its connection closes with the lock.
+    running.join(timeout=10)
+
+    assert reload(client, batch)["indexing"]["state"] == "done"
+
+
+@pytest.mark.parametrize("missing", ["ollama", "voikko"])
+def test_a_batch_is_not_started_without_ollama_or_voikko_and_can_be_queued_again(
+    client: TestClient, worker: IndexWorker, analyzer: FakeAnalyzer, pdf, missing: str
+) -> None:
+    available = False
+    setattr(worker, f"{missing}_available", lambda: available)
+    batch = upload(client, pdf(BOARD_4, PAGE_2))
+    confirm(client, batch)
+
+    worker.run_next()
+
+    stopped = reload(client, batch)
+    assert (stopped["indexing"], statuses(stopped)) == ({"state": "stopped", "reason": missing}, ["pending"])
+    assert analyzer.calls == 0
+    # Once it's running, the page queues the batch again.
+    available = True
+    assert client.post(f"/api/uploads/{batch['id']}/index").json()["indexing"]["state"] == "queued"
+    worker.run_next()
+    assert statuses(reload(client, batch)) == ["indexed"]
+
+
+def test_queuing_a_batch_stopped_by_failures_again_retries_the_failed_files(
+    client: TestClient, worker: IndexWorker, analyzer: FakeAnalyzer, pdf
+) -> None:
+    worker.settings = worker.settings.model_copy(update={"max_consecutive_failures": 1})
+    analyzer.error = RuntimeError("the model returned nonsense")
+    batch = upload(client, pdf(BOARD_4, PAGE_2), pdf(AUTUMN, PAGE_2))
+    confirm(client, batch)
+
+    worker.run_next()
+
+    stopped = reload(client, batch)
+    assert stopped["indexing"] == {"state": "stopped", "reason": "failures"}
+    failed = stopped["files"][0]["indexing"]
+    assert (failed["status"], failed["error"]) == ("failed", "RuntimeError: the model returned nonsense")
+    assert statuses(stopped) == ["failed", "pending"]  # the run never reached the second
+    analyzer.error = None
+    queued = client.post(f"/api/uploads/{batch['id']}/index").json()
+    assert statuses(queued) == ["waiting", "waiting"]
+    worker.run_next()
+    assert statuses(reload(client, batch)) == ["indexed", "indexed"]
+
+
+def test_a_batch_left_pending_by_a_restart_is_interrupted_until_it_is_indexed(
+    client: TestClient,
+    conn: psycopg.Connection,
+    settings: Settings,
+    analyzer: FakeAnalyzer,
+    pdf,
+    docs_root: Path,
+) -> None:
+    batch = upload(client, pdf(BOARD_4, PAGE_2))
+    rel_path = confirm(client, batch)["files"][0]["rel_path"]
+    # The queue is lost when `mi serve` stops; so is a batch saved before indexing from the app existed.
+    restarted = IndexWorker(settings, analyzer, lambda: True, lambda: True)
+
+    with TestClient(create_app(settings, restarted), headers=APP_HEADER) as after_restart:
+        interrupted = reload(after_restart, batch)
+        assert (interrupted["indexing"], statuses(interrupted)) == (
+            {"state": "interrupted", "reason": None},
+            ["pending"],
+        )
+        index_file(conn, docs_root / rel_path, docs_root, analyzer, MODEL)  # `mi index` finishes it
+        assert reload(after_restart, batch)["indexing"]["state"] == "done"
+        # Nothing is left to index, so nothing is queued.
+        after_restart.post(f"/api/uploads/{batch['id']}/index")
+        assert not restarted.run_next()
+
+
+def test_a_batch_with_nothing_filed_has_nothing_to_index(
+    client: TestClient, conn: psycopg.Connection, worker: IndexWorker, pdf, docs_root: Path
+) -> None:
+    index_board_meeting(conn, docs_root, "4/2026", date(2026, 5, 12))
+    batch = upload(client, pdf(BOARD_4))
+
+    confirmed = confirm(client, batch)
+
+    assert (confirmed["indexing"], statuses(confirmed)) == (None, [None])
+    assert not worker.run_next()
+
+
+def test_a_batch_in_preview_cannot_be_queued(client: TestClient, worker: IndexWorker, pdf) -> None:
+    batch = upload(client, pdf(BOARD_4))
+
+    response = client.post(f"/api/uploads/{batch['id']}/index")
+
+    assert (response.status_code, response.json()["detail"]) == (409, {"reason": "not_confirmed"})
+    assert not worker.run_next()
+
+
+def test_the_worker_thread_indexes_saved_batches_in_the_background(
+    client: TestClient, worker: IndexWorker, pdf
+) -> None:
+    worker.start()
+    try:
+        batch = upload(client, pdf(BOARD_4, PAGE_2))
+        confirm(client, batch)
+        assert wait_for(lambda: reload(client, batch)["indexing"]["state"] == "done")
+    finally:
+        worker.stop()
+    assert statuses(reload(client, batch)) == ["indexed"]
 
 
 @pytest.mark.parametrize(
