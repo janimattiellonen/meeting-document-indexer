@@ -755,8 +755,10 @@ Each step is usable on its own:
 1. Detection and the naming rules, as pure functions, with tests for every kind. ✅
 2. Upload and preview: the tables, the API and the `/lisaa` pages. Nothing is written to `DOCS_ROOT`
    yet. Until step 3, the batch page says that saving and indexing aren't available yet. ✅
-3. Confirmation: filing, and `confirmed_meetings` used by indexing and `mi refresh`. Afterwards the
-   page says to run `mi index`. ✅
+3. Confirmation: filing, and `confirmed_meetings` used by indexing and `mi refresh`. Indexing and
+   `mi refresh` also read from where the minutes start, as detection does (§12 "Detection"), so
+   e-signed minutes are read from the page after the cover page. Afterwards the page says to run
+   `mi index`. ✅
 4. Background indexing, the lock and the batch page's progress.
 5. Deleting old unconfirmed batches.
 
