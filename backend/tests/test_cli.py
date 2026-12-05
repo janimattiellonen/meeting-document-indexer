@@ -1,14 +1,18 @@
-"""Command-line helpers that don't need the database or the LLM."""
+"""The command line, without the LLM. Only the run lock test needs the database."""
 
 from pathlib import Path
 
+import psycopg
 import pytest
 import typer
+from helpers import PAGE_1, write_pdf
 from typer.testing import CliRunner
 
 from meeting_indexer import cli, db
 from meeting_indexer.cli import changed_files, resolve_targets
+from meeting_indexer.config import Settings
 from meeting_indexer.extract import sha256
+from meeting_indexer.indexer import try_run_lock
 from meeting_indexer.search import lemmas
 
 
@@ -111,3 +115,31 @@ def test_indexing_refuses_to_start_without_voikko(
 
     assert result.exit_code == 1
     assert "brew install libvoikko" in result.output
+
+
+def test_indexing_refuses_to_start_while_another_run_holds_the_lock(
+    conn: psycopg.Connection, database_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = Settings(
+        _env_file=None,  # pyright: ignore[reportCallIssue]
+        database_url=database_url,
+        docs_root=tmp_path / "documents",
+        logs_root=tmp_path / "logs",
+    )
+    write_pdf(settings.docs_root / "2019" / "hallitus-3-2019.pdf", [PAGE_1])
+
+    def no_analyzer(*args: object) -> None:
+        raise AssertionError("the analyzer must not start")
+
+    monkeypatch.setattr(cli, "get_settings", lambda: settings)
+    monkeypatch.setattr(db, "get_settings", lambda: settings)
+    monkeypatch.setattr(cli, "require_voikko", lambda: None)
+    monkeypatch.setattr(cli, "TimeLimitedAnalyzer", no_analyzer)
+    assert try_run_lock(conn)  # the web app is indexing a batch
+
+    result = CliRunner().invoke(cli.app, ["index"])
+
+    assert result.exit_code == 1
+    assert "Another indexing run is in progress" in result.output
+    assert db.stored_states(conn) == {}  # nothing registered, no run log
+    assert not settings.logs_root.exists()

@@ -8,6 +8,15 @@ from pydantic import BaseModel, Field
 # Bump when the prompt or schema changes; documents extracted with an older version are re-extracted.
 EXTRACTOR_VERSION = "2"
 
+
+def ollama_responds(host: str) -> bool:
+    try:
+        ollama.Client(host=host, timeout=10).list()
+        return True
+    except Exception:
+        return False
+
+
 MeetingType = Literal["board", "spring_general", "autumn_general", "extraordinary", "other"]
 
 

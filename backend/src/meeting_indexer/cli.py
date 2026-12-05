@@ -4,17 +4,26 @@ import json
 import logging
 from collections import Counter, defaultdict
 from collections.abc import Mapping
-from datetime import datetime
 from pathlib import Path
 from typing import Annotated
 
 import ollama
+import psycopg
 import typer
 
 from meeting_indexer import boards, db, evaluation, people
 from meeting_indexer.config import REPO_ROOT, get_settings
 from meeting_indexer.extract import SUPPORTED_SUFFIXES, discover, normalize_path, relative_path, sha256
-from meeting_indexer.indexer import Result, ResultStatus, RunStopped, TimeLimitedAnalyzer, index_paths
+from meeting_indexer.indexer import (
+    Result,
+    ResultStatus,
+    RunStopped,
+    TimeLimitedAnalyzer,
+    index_paths,
+    run_log,
+    try_run_lock,
+)
+from meeting_indexer.llm import ollama_responds
 from meeting_indexer.normalize import classify_meeting, minutes_page
 from meeting_indexer.search import lemmas
 
@@ -23,7 +32,6 @@ people_app = typer.Typer(help="List people, and fix how names were matched to th
 app.add_typer(people_app, name="people")
 
 EVAL_DIR = REPO_ROOT / "data" / "eval"
-LOG_DIR = REPO_ROOT / "data" / "logs"
 
 Paths = Annotated[
     list[Path] | None,
@@ -60,14 +68,6 @@ def report(ok: bool, label: str, detail: str) -> None:
 
 def has_model(available: set[str], name: str) -> bool:
     return name in available or f"{name}:latest" in available
-
-
-def ollama_responds(host: str) -> bool:
-    try:
-        ollama.Client(host=host, timeout=10).list()
-        return True
-    except Exception:
-        return False
 
 
 def format_duration(seconds: float) -> str:
@@ -222,18 +222,6 @@ def rel_path_of(path: Path) -> str:
     return normalize_path(path.as_posix())
 
 
-def start_run_log() -> Path:
-    """A log file for this run in data/logs/, with every document's outcome and full error details."""
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
-    path = LOG_DIR / f"index-{datetime.now():%Y%m%d-%H%M%S}.log"
-    handler = logging.FileHandler(path, encoding="utf-8")
-    handler.setLevel(logging.INFO)
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-    logging.getLogger().addHandler(handler)
-    logging.getLogger("meeting_indexer").setLevel(logging.INFO)
-    return path
-
-
 STATUS_COLORS: dict[ResultStatus, str] = {
     "indexed": "green",
     "skipped": "bright_black",
@@ -252,6 +240,12 @@ def require_voikko() -> None:
         raise typer.Exit(1) from None
 
 
+ANOTHER_RUN = (
+    "Another indexing run is in progress: the web app is indexing uploaded minutes, or another `mi index` is"
+    " running. Try again when it has finished."
+)
+
+
 def run_index(paths: list[Path] | None, force: bool, retry_failed: bool, time_limit: int | None) -> None:
     # Checked before any extraction: storing a document needs its base forms, so without Voikko every
     # document would fail only after its slow LLM extraction.
@@ -263,7 +257,18 @@ def run_index(paths: list[Path] | None, force: bool, retry_failed: bool, time_li
         raise typer.Exit(1)
 
     limit = time_limit or settings.doc_time_limit_seconds
-    log_path = start_run_log()
+    with db.connect() as conn:
+        if not try_run_lock(conn):  # held until the connection closes, at the end of the run
+            typer.echo(ANOTHER_RUN)
+            raise typer.Exit(1)
+        with run_log(settings.logs_root) as log_path:
+            index_and_report(conn, files, force, retry_failed, limit, log_path)
+
+
+def index_and_report(
+    conn: psycopg.Connection, files: list[Path], force: bool, retry_failed: bool, limit: int, log_path: Path
+) -> None:
+    settings = get_settings()
     log = logging.getLogger("meeting_indexer.run")
     log.info("run started: %d files, time limit %d s per document", len(files), limit)
     typer.echo(f"{len(files)} files, time limit {format_duration(limit)} per document. Log: {log_path}\n")
@@ -296,22 +301,21 @@ def run_index(paths: list[Path] | None, force: bool, retry_failed: bool, time_li
             typer.echo(typer.style(f"      {result.error}", fg="red"))
 
     stopped: RunStopped | None = None
-    with db.connect() as conn:
-        try:
-            results = index_paths(
-                conn,
-                files,
-                settings.docs_root,
-                analyzer,
-                settings.llm_model,
-                force=force,
-                retry_failed=retry_failed,
-                max_consecutive_failures=settings.max_consecutive_failures,
-                service_available=lambda: ollama_responds(settings.ollama_host),
-                on_result=on_result,
-            )
-        except RunStopped as e:
-            stopped, results = e, e.results
+    try:
+        results = index_paths(
+            conn,
+            files,
+            settings.docs_root,
+            analyzer,
+            settings.llm_model,
+            force=force,
+            retry_failed=retry_failed,
+            max_consecutive_failures=settings.max_consecutive_failures,
+            service_available=lambda: ollama_responds(settings.ollama_host),
+            on_result=on_result,
+        )
+    except RunStopped as e:
+        stopped, results = e, e.results
 
     totals = Counter(r.status for r in results)
     summary = ", ".join(f"{s}: {totals[s]}" for s in STATUS_COLORS)
