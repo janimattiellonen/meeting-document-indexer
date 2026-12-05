@@ -5,10 +5,12 @@ can never hold up a run. Every outcome is recorded per document; nothing a run s
 """
 
 import logging
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Literal
 
@@ -37,6 +39,10 @@ from meeting_indexer.normalize import (
 from meeting_indexer.search.lemmas import document_lemmas
 
 log = logging.getLogger(__name__)
+
+# Held for the whole of an indexing run by `mi index`, `mi reindex` and the web app's worker, so that only one
+# runs at a time: two runs could process the same file, and would load the model twice.
+RUN_LOCK = "indexing run"
 
 
 @dataclass
@@ -86,9 +92,41 @@ class Result:
 class RunStopped(Exception):
     """The run was stopped because of a problem that isn't about any single document."""
 
-    def __init__(self, reason: str, results: list[Result]) -> None:
+    def __init__(self, reason: str, results: list[Result], cause: Literal["service", "failures"]) -> None:
         super().__init__(reason)
         self.results = results
+        self.cause = cause  # the LLM service stopped responding, or several documents in a row failed
+
+
+def try_run_lock(conn: psycopg.Connection) -> bool:
+    """Take the indexing run lock for this connection's session; False if another run holds it. Closing the
+    connection releases it."""
+    row = conn.execute("SELECT pg_try_advisory_lock(hashtext(%s))", (RUN_LOCK,)).fetchone()
+    assert row is not None
+    return row[0]
+
+
+@contextmanager
+def run_log(logs_root: Path) -> Iterator[Path]:
+    """A log file in logs_root for the indexing run in this thread, with every document's outcome and full
+    error details. Only this thread's records go in it: in the API, requests are logged from other threads."""
+    logs_root.mkdir(parents=True, exist_ok=True)
+    path = logs_root / f"index-{datetime.now():%Y%m%d-%H%M%S-%f}.log"
+    handler = logging.FileHandler(path, encoding="utf-8")
+    handler.setLevel(logging.INFO)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    thread = threading.get_ident()
+    handler.addFilter(lambda record: record.thread == thread)
+    package = logging.getLogger("meeting_indexer")
+    level = package.level
+    package.setLevel(logging.INFO)
+    logging.getLogger().addHandler(handler)
+    try:
+        yield path
+    finally:
+        logging.getLogger().removeHandler(handler)
+        package.setLevel(level)
+        handler.close()
 
 
 def should_skip(stored: db.StoredDocument | None, digest: str, model: str, retry_failed: bool) -> bool:
@@ -321,9 +359,9 @@ def index_paths(
             elif result.status in db.FAILED:
                 consecutive_failures += 1
                 if service_available is not None and not service_available():
-                    raise RunStopped("the LLM service is not responding", results)
+                    raise RunStopped("the LLM service is not responding", results, "service")
                 if consecutive_failures >= max_consecutive_failures:
-                    raise RunStopped(f"{consecutive_failures} documents in a row failed", results)
+                    raise RunStopped(f"{consecutive_failures} documents in a row failed", results, "failures")
     except BaseException:
         # Refresh what was indexed, but never let a second error (the connection may be the reason the
         # run failed) replace the first: `mi refresh` can redo it.

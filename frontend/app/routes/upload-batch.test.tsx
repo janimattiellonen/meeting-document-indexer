@@ -1,7 +1,7 @@
 import type { ComponentProps } from "react";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createRoutesStub } from "react-router";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { Batch } from "~/api/client";
 
@@ -23,8 +23,10 @@ const batch = {
       number_suggested: false,
       problems: [],
       warnings: [],
+      indexing: null,
     },
   ],
+  indexing: null,
 } as unknown as Batch;
 
 afterEach(cleanup);
@@ -89,7 +91,11 @@ describe("a failed save", () => {
   });
 });
 
-function stubWith(page: Batch, action: (form: FormData) => unknown = () => null) {
+function stubWith(
+  page: Batch,
+  action: (form: FormData) => unknown = () => null,
+  loader: () => null = () => null,
+) {
   const props = { loaderData: { batch: page }, actionData: undefined } as unknown as ComponentProps<
     typeof UploadBatch
   >;
@@ -97,7 +103,7 @@ function stubWith(page: Batch, action: (form: FormData) => unknown = () => null)
     {
       path: "/lisaa/:batchId",
       Component: () => <UploadBatch {...props} />,
-      loader: () => null,
+      loader,
       HydrateFallback: () => null,
       action: async ({ request }) => action(await request.formData()),
     },
@@ -117,7 +123,7 @@ describe("saving the batch", () => {
     const Stub = stubWith(batch);
     render(<Stub initialEntries={["/lisaa/abc"]} />);
 
-    const save = await screen.findByRole("button", { name: "Tallenna" });
+    const save = await screen.findByRole("button", { name: "Tallenna ja indeksoi" });
     expect(save).toHaveProperty("disabled", true);
     expect(screen.getByText("Korjaa tai poista korjattavat tiedostot ennen tallentamista.")).toBeTruthy();
   });
@@ -130,7 +136,7 @@ describe("saving the batch", () => {
     });
     render(<Stub initialEntries={["/lisaa/abc"]} />);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Tallenna" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Tallenna ja indeksoi" }));
 
     await waitFor(() => expect(intents).toEqual(["confirm"]));
   });
@@ -144,17 +150,87 @@ describe("saving the batch", () => {
       ready: false,
       warnings: [{ code: "same_file", skips: true, meeting_id: null, file_id: null, batch_id: null }],
     };
-    const saved = { ...batch, confirmed_at: "2026-01-02T00:00:00Z", files: [skipped, readyFile] } as Batch;
+    const indexed = {
+      ...readyFile,
+      indexing: { status: "indexed", meeting_id: 7, error: null, seconds: 92 },
+    };
+    const saved = {
+      ...batch,
+      confirmed_at: "2026-01-02T00:00:00Z",
+      files: [skipped, indexed],
+      indexing: { state: "done", reason: null },
+    } as Batch;
     const Stub = stubWith(saved);
     render(<Stub initialEntries={["/lisaa/abc"]} />);
 
     expect(await screen.findByText("Ohitettu", { selector: "span.rounded-full" })).toBeTruthy();
-    expect(screen.getByText("Tallennettu", { selector: "span.rounded-full" })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Tallenna" })).toBeNull();
-    expect(screen.getByText("mi index")).toBeTruthy();
+    expect(screen.getByText("Indeksoitu", { selector: "span.rounded-full" })).toBeTruthy();
+    expect(screen.getByRole("status").textContent).toBe("Kaikki tallennetut tiedostot on indeksoitu.");
+    expect(screen.getByRole("link", { name: "Avaa kokous" }).getAttribute("href")).toBe("/kokoukset/7");
+    expect(screen.queryByRole("button", { name: "Tallenna ja indeksoi" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Jatka indeksointia" })).toBeNull();
     // The skipped file is selected first; its uploaded copy is gone.
     expect(
       screen.getByText("Ohitettua tiedostoa ei tallennettu, joten sitä ei voi enää näyttää."),
     ).toBeTruthy();
+  });
+});
+
+describe("indexing in the background", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("shows the progress and reloads the batch every 5 s while running", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const running = {
+      ...batch,
+      confirmed_at: "2026-01-02T00:00:00Z",
+      files: [
+        { ...readyFile, indexing: { status: "indexing", meeting_id: null, error: null, seconds: 30 } },
+        {
+          ...readyFile,
+          id: 2,
+          indexing: { status: "waiting", meeting_id: null, error: null, seconds: null },
+        },
+      ],
+      indexing: { state: "running", reason: null },
+    } as Batch;
+    let loads = 0;
+    const Stub = stubWith(running, undefined, () => {
+      loads += 1;
+      return null;
+    });
+    render(<Stub initialEntries={["/lisaa/abc"]} />);
+
+    expect((await screen.findByRole("status")).textContent).toBe(
+      "Indeksoidaan: 0/2 valmiina, noin 3 min jäljellä.",
+    );
+    expect(screen.getByText("Indeksoidaan", { selector: "span.rounded-full" })).toBeTruthy();
+    expect(screen.getByText("Indeksointi on kestänyt 30 s.")).toBeTruthy();
+    const before = loads;
+    await vi.advanceTimersByTimeAsync(5000);
+    await waitFor(() => expect(loads).toBe(before + 1));
+  });
+
+  it("offers to continue an interrupted batch", async () => {
+    const intents: unknown[] = [];
+    const interrupted = {
+      ...batch,
+      confirmed_at: "2026-01-02T00:00:00Z",
+      files: [
+        { ...readyFile, indexing: { status: "pending", meeting_id: null, error: null, seconds: null } },
+      ],
+      indexing: { state: "interrupted", reason: null },
+    } as Batch;
+    const Stub = stubWith(interrupted, (form) => {
+      intents.push(form.get("intent"));
+      return null;
+    });
+    render(<Stub initialEntries={["/lisaa/abc"]} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Jatka indeksointia" }));
+
+    await waitFor(() => expect(intents).toEqual(["index"]));
   });
 });

@@ -457,7 +457,7 @@
     "/api/uploads/{batch_id}": {
       "get": {
         "summary": "Upload Batch",
-        "description": "The batch's files with their fields, titles, paths, problems and warnings. Once confirmed, where each\nfile was filed, or the warnings that left it out.",
+        "description": "The batch's files with their fields, titles, paths, problems and warnings. Once confirmed, where each\nfile was filed and how far its indexing has got, or the warnings that left it out.",
         "operationId": "upload_batch_api_uploads__batch_id__get",
         "parameters": [
           {
@@ -673,8 +673,49 @@
     "/api/uploads/{batch_id}/confirm": {
       "post": {
         "summary": "Confirm Upload Batch",
-        "description": "File the ready documents under DOCS_ROOT and store their confirmed values. Duplicates are left out.\n\nThe filed documents are registered as pending, for `mi index`. 409 if the batch has been confirmed, and\n422 while a file that isn't left out needs fixing; nothing is filed then.",
+        "description": "File the ready documents under DOCS_ROOT, store their confirmed values and queue them for indexing.\nDuplicates are left out.\n\n409 if the batch has been confirmed, and 422 while a file that isn't left out needs fixing, and 409 (with\nthe file ids) while a staged copy is missing; nothing is filed then.",
         "operationId": "confirm_upload_batch_api_uploads__batch_id__confirm_post",
+        "parameters": [
+          {
+            "name": "batch_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Batch Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Batch"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/uploads/{batch_id}/index": {
+      "post": {
+        "summary": "Index Upload Batch",
+        "description": "Queue a confirmed batch for indexing again: its files still pending, and those that failed or timed\nout. For a batch that was interrupted or stopped. Nothing changes for a batch that is queued or running,\nor has nothing left to index. 409 for a batch in preview.",
+        "operationId": "index_upload_batch_api_uploads__batch_id__index_post",
         "parameters": [
           {
             "name": "batch_id",
@@ -784,6 +825,16 @@
             },
             "type": "array",
             "title": "Files"
+          },
+          "indexing": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BatchIndexing"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -791,7 +842,8 @@
           "id",
           "created_at",
           "confirmed_at",
-          "files"
+          "files",
+          "indexing"
         ],
         "title": "Batch"
       },
@@ -874,6 +926,16 @@
           "ready": {
             "type": "boolean",
             "title": "Ready"
+          },
+          "indexing": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FileIndexing"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -888,9 +950,49 @@
           "rel_path",
           "problems",
           "warnings",
-          "ready"
+          "ready",
+          "indexing"
         ],
         "title": "BatchFile"
+      },
+      "BatchIndexing": {
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "blocked",
+              "running",
+              "stopped",
+              "interrupted",
+              "done"
+            ],
+            "title": "State"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "ollama",
+                  "voikko",
+                  "failures",
+                  "error"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "state",
+          "reason"
+        ],
+        "title": "BatchIndexing"
       },
       "BatchSummary": {
         "properties": {
@@ -1170,6 +1272,73 @@
         "type": "object",
         "title": "FileChanges",
         "description": "The fields to change. A field left out keeps its value; null clears it."
+      },
+      "FileIndexing": {
+        "properties": {
+          "status": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "pending",
+                  "indexed",
+                  "no_text",
+                  "failed",
+                  "timed_out"
+                ]
+              },
+              {
+                "type": "string",
+                "enum": [
+                  "waiting",
+                  "indexing"
+                ]
+              }
+            ],
+            "title": "Status"
+          },
+          "meeting_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Meeting Id"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Seconds"
+          }
+        },
+        "type": "object",
+        "required": [
+          "status",
+          "meeting_id",
+          "error",
+          "seconds"
+        ],
+        "title": "FileIndexing"
       },
       "HTTPValidationError": {
         "properties": {

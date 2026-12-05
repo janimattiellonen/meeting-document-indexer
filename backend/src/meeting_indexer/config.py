@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     docs_root: Path = Path("data/documents")
     # Uploads wait here until they're filed: never in docs_root, because `mi index` picks up everything there.
     uploads_root: Path = Path("data/uploads")
+    # A log file for each indexing run, from `mi index` and from the web app alike.
+    logs_root: Path = Path("data/logs")
     ollama_host: str = "http://127.0.0.1:11434"
     llm_model: str = "qwen3.8:27b-mlx"
     embed_model: str = "bge-m3"
@@ -33,7 +35,7 @@ class Settings(BaseSettings):
     # Stop a run after this many documents fail in a row: that points at the system, not the files.
     max_consecutive_failures: int = 3
 
-    @field_validator("docs_root", "uploads_root")
+    @field_validator("docs_root", "uploads_root", "logs_root")
     @classmethod
     def resolve_from_repo_root(cls, value: Path) -> Path:
         return value if value.is_absolute() else (REPO_ROOT / value).resolve()

@@ -55,6 +55,20 @@ WarningCode = Literal[
 # What tells two minutes apart as meetings; see meeting_key.
 MeetingKey = tuple[Any, ...]
 
+# How far a filed file's indexing has got: its document's status, or, while the web app's worker has its
+# batch, waiting for its turn or being indexed.
+IndexingStatus = db.DocumentStatus | Literal["waiting", "indexing"]
+
+# A confirmed batch's indexing: queued for the worker, blocked while another run (`mi index`) holds the lock,
+# running, stopped by the worker (see StopReason), interrupted (files still pending that the worker isn't
+# indexing: `mi serve` stopped mid-run, or the batch was saved before indexing from the app existed), or done.
+# Done can include files that failed or timed out.
+IndexingState = Literal["queued", "blocked", "running", "stopped", "interrupted", "done"]
+
+# Why the worker stopped a batch: Ollama or Voikko not available, several documents in a row failing, or an
+# unexpected error (in the API's log).
+StopReason = Literal["ollama", "voikko", "failures", "error"]
+
 
 @dataclass
 class UploadWarning:
@@ -64,6 +78,23 @@ class UploadWarning:
     meeting_id: int | None = None  # the meeting it repeats; None while that one is waiting to be indexed
     file_id: int | None = None  # the earlier file of the batch
     batch_id: UUID | None = None  # the other batch
+
+
+# No defaults in these: a field with one is optional in the frontend's generated types.
+
+
+@dataclass
+class FileIndexing:
+    status: IndexingStatus
+    meeting_id: int | None  # indexed: the meeting's page
+    error: str | None  # failed or timed out
+    seconds: float | None  # how long indexing took, or while indexing, has taken so far
+
+
+@dataclass
+class BatchIndexing:
+    state: IndexingState
+    reason: StopReason | None  # stopped: why
 
 
 @dataclass
@@ -81,6 +112,7 @@ class BatchFile:
     warnings: list[UploadWarning]
     # In preview: will be filed, with no problems and no warning that skips it. Once confirmed: was filed.
     ready: bool
+    indexing: FileIndexing | None  # once filed
 
 
 @dataclass
@@ -89,6 +121,7 @@ class Batch:
     created_at: datetime
     confirmed_at: datetime | None  # None while in preview
     files: list[BatchFile]
+    indexing: BatchIndexing | None  # once confirmed with at least one file filed
 
 
 @dataclass
@@ -195,8 +228,24 @@ def load_batch(conn: psycopg.Connection, batch_id: UUID, docs_root: Path, today:
         return None
     created_at, confirmed_at = row
     stored = _stored_files(conn, batch_id)
-    files = _outcomes(stored, today) if confirmed_at else _check(conn, batch_id, stored, docs_root, today)
-    return Batch(batch_id, created_at, confirmed_at, files)
+    if confirmed_at is None:
+        return Batch(batch_id, created_at, None, _check(conn, batch_id, stored, docs_root, today), None)
+    files = _outcomes(conn, stored, today)
+    filed = [f.indexing for f in files if f.indexing]
+    # From the documents alone; the worker adds what it is doing (background.IndexWorker.apply).
+    indexing = None
+    if filed:
+        indexing = BatchIndexing("interrupted" if any(i.status == "pending" for i in filed) else "done", None)
+    return Batch(batch_id, created_at, confirmed_at, files, indexing)
+
+
+def filed_paths(conn: psycopg.Connection, batch_id: UUID) -> list[str]:
+    """Where the files of a confirmed batch were filed, relative to DOCS_ROOT, in upload order."""
+    rows = conn.execute(
+        "SELECT rel_path FROM upload_files WHERE batch_id = %s AND rel_path IS NOT NULL ORDER BY id",
+        (batch_id,),
+    ).fetchall()
+    return [rel_path for (rel_path,) in rows]
 
 
 def list_batches(conn: psycopg.Connection, limit: int = 50) -> list[BatchSummary]:
@@ -413,8 +462,21 @@ def _stored_files(conn: psycopg.Connection, batch_id: UUID) -> list[_Stored]:
     ]
 
 
-def _outcomes(stored: list[_Stored], today: date) -> list[BatchFile]:
-    """The files of a confirmed batch: where each was filed, or the warnings that left it out."""
+def _outcomes(conn: psycopg.Connection, stored: list[_Stored], today: date) -> list[BatchFile]:
+    """The files of a confirmed batch: where each was filed and how far its indexing has got, or the warnings
+    that left it out."""
+    documents = {
+        rel_path: FileIndexing(status, meeting_id, error, seconds if status != "pending" else None)
+        for rel_path, status, error, seconds, meeting_id in conn.execute(
+            """
+            SELECT d.rel_path, d.status, d.error, d.duration_seconds, m.id
+            FROM documents d LEFT JOIN meetings m ON m.document_id = d.id
+            WHERE d.rel_path = ANY(%s)
+            """,
+            ([f.rel_path for f in stored if f.rel_path],),
+        )
+    }
+    pending = FileIndexing("pending", None, None, None)
     files = []
     for f in stored:
         found = problems(f.fields, today)
@@ -431,6 +493,8 @@ def _outcomes(stored: list[_Stored], today: date) -> list[BatchFile]:
                 problems=found,
                 warnings=f.skipped,
                 ready=f.rel_path is not None,
+                # The confirmation registered it as pending, so its row is missing only if removed by hand.
+                indexing=documents.get(f.rel_path, pending) if f.rel_path else None,
             )
         )
     return files
@@ -536,6 +600,7 @@ def _check(
                 problems=found,
                 warnings=warnings,
                 ready=not found and not any(w.skips for w in warnings),
+                indexing=None,
             )
         )
     return checked

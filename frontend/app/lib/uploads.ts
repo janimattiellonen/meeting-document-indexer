@@ -1,4 +1,13 @@
-import type { BatchFile, FileChanges, UploadKind, UploadProblem, UploadWarning } from "~/api/client";
+import type {
+  Batch,
+  BatchFile,
+  BatchIndexing,
+  FileChanges,
+  FileIndexing,
+  UploadKind,
+  UploadProblem,
+  UploadWarning,
+} from "~/api/client";
 
 // From the generated API schema: a kind added to the backend fails typecheck until it has a label here.
 // The order is the order of the kind select.
@@ -63,6 +72,110 @@ export function saveBlocker(files: BatchFile[]): string | null {
     return "Lisäyksessä ei ole tallennettavia tiedostoja.";
   }
   return null;
+}
+
+export type IndexingStatus = FileIndexing["status"];
+
+export const INDEXING_STATUSES: Record<IndexingStatus, string> = {
+  waiting: "Odottaa",
+  indexing: "Indeksoidaan",
+  indexed: "Indeksoitu",
+  no_text: "Ei tekstiä",
+  failed: "Epäonnistui",
+  timed_out: "Aikakatkaisu",
+  pending: "Ei indeksoitu",
+};
+
+/** While the worker has the batch, queued, blocked or running. The page reloads it until then. */
+export function isIndexing(batch: Batch): boolean {
+  return batch.indexing !== null && ACTIVE.includes(batch.indexing.state);
+}
+
+/** The batch can be queued again: files are still pending, or failed or timed out, and the worker hasn't it. */
+export function canResume(batch: Batch): boolean {
+  return !isIndexing(batch) && filedIndexing(batch).some((indexing) => !COMPLETED.includes(indexing.status));
+}
+
+/** "Jatka indeksointia" while files are still pending; "Yritä uudelleen" when only failed ones are left. */
+export function resumeLabel(batch: Batch): string {
+  return filedIndexing(batch).some((indexing) => indexing.status === "pending")
+    ? "Jatka indeksointia"
+    : "Yritä uudelleen";
+}
+
+/** How the batch's indexing is going, as a sentence; null for a batch with nothing filed. */
+export function indexingSummary(batch: Batch): string | null {
+  if (batch.indexing === null) {
+    return null;
+  }
+  const filed = filedIndexing(batch);
+  switch (batch.indexing.state) {
+    case "queued":
+      return "Odottaa indeksointia.";
+    case "blocked":
+      return "Odottaa, että komentoriviltä käynnistetty indeksointi (mi index) päättyy.";
+    case "running": {
+      const finished = filed.filter((indexing) => FINISHED.includes(indexing.status)).length;
+      return `Indeksoidaan: ${finished}/${filed.length} valmiina, ${timeLeftText(timeLeft(filed))}.`;
+    }
+    case "stopped":
+      return STOP_REASONS[batch.indexing.reason ?? "error"];
+    case "interrupted":
+      return "Indeksointi keskeytyi ennen kuin kaikki tiedostot oli indeksoitu, esimerkiksi koska palvelin pysäytettiin.";
+    case "done": {
+      const failed = filed.filter((indexing) => FAILED.includes(indexing.status)).length;
+      return failed === 0
+        ? "Kaikki tallennetut tiedostot on indeksoitu."
+        : `Indeksointi on valmis, mutta ${fileCount(failed)} epäonnistui.`;
+    }
+  }
+}
+
+/**
+ * Seconds left: the files waiting and the rest of the one being indexed, at the average time of the batch's
+ * files indexed so far, or 90 s per document before the first is done.
+ */
+export function timeLeft(files: FileIndexing[]): number {
+  const took = files.flatMap((indexing) =>
+    indexing.status === "indexed" && indexing.seconds !== null ? [indexing.seconds] : [],
+  );
+  const perDocument =
+    took.length > 0 ? took.reduce((sum, seconds) => sum + seconds, 0) / took.length : SECONDS_PER_DOCUMENT;
+  const waiting = files.filter((indexing) => indexing.status === "waiting").length;
+  const current = files.find((indexing) => indexing.status === "indexing");
+  const currentLeft = current ? Math.max(perDocument - (current.seconds ?? 0), 0) : 0;
+  return waiting * perDocument + currentLeft;
+}
+
+/** "noin 3 min jäljellä", or "alle minuutti jäljellä". */
+export function timeLeftText(seconds: number): string {
+  return seconds < 60 ? "alle minuutti jäljellä" : `noin ${Math.round(seconds / 60)} min jäljellä`;
+}
+
+/** 80 -> "1 min 20 s", 45 -> "45 s". */
+export function formatSeconds(seconds: number): string {
+  const whole = Math.round(seconds);
+  const minutes = Math.floor(whole / 60);
+  return minutes === 0 ? `${whole} s` : `${minutes} min ${whole % 60} s`;
+}
+
+/** What to say about a filed file's indexing beyond its status; null when there's nothing to add. */
+export function indexingNote(indexing: FileIndexing): string | null {
+  switch (indexing.status) {
+    case "indexing":
+      return `Indeksointi on kestänyt ${formatSeconds(indexing.seconds ?? 0)}.`;
+    case "indexed":
+      return indexing.seconds === null ? null : `Indeksointi kesti ${formatSeconds(indexing.seconds)}.`;
+    case "no_text":
+      return "Tiedostossa ei ole tekstiä, joten siitä ei saatu kokouksen tietoja. Se on luultavasti skannattu.";
+    case "failed":
+      return `Indeksointi epäonnistui: ${indexing.error ?? "tuntematon virhe"}`;
+    case "timed_out":
+      return "Indeksointi ei valmistunut aikarajassa.";
+    case "waiting":
+    case "pending":
+      return null;
+  }
 }
 
 export function fileCount(count: number): string {
@@ -167,6 +280,18 @@ export function confirmErrorMessage(status: number, error?: unknown): string {
   }
 }
 
+/** Why queuing the batch for indexing again failed. */
+export function indexErrorMessage(status: number): string {
+  switch (status) {
+    case 404:
+      return "Lisäystä ei enää ole.";
+    case 409:
+      return "Lisäystä ei ole vielä tallennettu.";
+    default:
+      return `Indeksoinnin käynnistys ei onnistunut (virhe ${status}).`;
+  }
+}
+
 export function changeErrorMessage(status: number): string {
   switch (status) {
     case 404:
@@ -181,6 +306,23 @@ export function changeErrorMessage(status: number): string {
 }
 
 type Field = keyof BatchFile["fields"];
+
+// A normal document takes about this long, so it's the estimate until a file of the batch has been indexed.
+const SECONDS_PER_DOCUMENT = 90;
+
+const ACTIVE: BatchIndexing["state"][] = ["queued", "blocked", "running"];
+const COMPLETED: IndexingStatus[] = ["indexed", "no_text"];
+const FAILED: IndexingStatus[] = ["failed", "timed_out"];
+const FINISHED: IndexingStatus[] = [...COMPLETED, ...FAILED];
+
+const STOP_REASONS: Record<NonNullable<BatchIndexing["reason"]>, string> = {
+  ollama: "Indeksointi pysähtyi, koska Ollama ei vastaa. Käynnistä Ollama ja jatka sitten indeksointia.",
+  voikko:
+    "Indeksointi ei alkanut, koska Voikkoa ei löydy. Asenna se komennolla brew install libvoikko ja jatka sitten indeksointia.",
+  failures:
+    "Indeksointi pysähtyi, koska useampi tiedosto epäonnistui peräkkäin. Vika on luultavasti muualla kuin tiedostoissa: katso syy indeksoinnin lokista (data/logs/) ja jatka sitten indeksointia.",
+  error: "Indeksointi pysähtyi odottamattomaan virheeseen. Virhe näkyy palvelimen (mi serve) tulosteessa.",
+};
 
 type RejectedUpload = { detail: { reason: "not_pdf" | "too_large"; file: string } };
 
@@ -201,6 +343,10 @@ const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 function isUploadKind(value: string): value is UploadKind {
   // hasOwn, not `in`: "toString" is in every object.
   return Object.hasOwn(UPLOAD_KINDS, value);
+}
+
+function filedIndexing(batch: Batch): FileIndexing[] {
+  return batch.files.flatMap((file) => (file.indexing ? [file.indexing] : []));
 }
 
 function hasReason(error: unknown, reason: string): boolean {

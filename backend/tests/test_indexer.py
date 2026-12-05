@@ -273,6 +273,7 @@ def test_run_stops_after_consecutive_failures_and_leaves_the_rest_pending(
         )
 
     assert [r.status for r in stopped.value.results] == ["indexed", "failed", "failed", "failed"]
+    assert stopped.value.cause == "failures"
     assert status_of(conn, "5.pdf") == ("pending", 0, False)
 
 
@@ -292,7 +293,7 @@ def test_run_stops_at_once_when_the_llm_service_is_down(
     with pytest.raises(RunStopped, match="not responding") as stopped:
         index_paths(conn, many, root, FailingFor("1.pdf"), MODEL, service_available=lambda: False)
 
-    assert len(stopped.value.results) == 1
+    assert (len(stopped.value.results), stopped.value.cause) == (1, "service")
     pending = [p.rel_path for p in db.problem_documents(conn) if p.status == "pending"]
     assert pending == ["2.pdf", "3.pdf", "4.pdf", "5.pdf"]
 

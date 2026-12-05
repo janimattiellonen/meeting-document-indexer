@@ -368,15 +368,18 @@ One document must never hold up a run, and nothing a run skips may go unrecorded
   - 3 documents in a row fail (`MAX_CONSECUTIVE_FAILURES`), which points at the system.
 
   Without this, a hung Ollama would cost the full limit for every remaining document.
+- **One run at a time.** `mi index`, `mi reindex` and the web app's indexing (§12) hold a Postgres
+  advisory lock for the whole run. `mi index` refuses to start while another run holds it.
 - **The gaps are always visible:**
   - Every file is registered as `pending` before processing starts, so files a stopped or
     crashed run never reached stay listed.
   - `mi status` lists pending, timed-out, failed and scanned documents. It also compares the
     disk with the database: files not registered yet, files changed since indexing, and files
     that are gone from disk.
-- **Every run writes a log file** to `data/logs/index-<time>.log` (gitignored). It records each
-  document's outcome, full error tracebacks (including those from the worker process), and the
-  names of documents not reached if the run stopped.
+- **Every run writes a log file** to `data/logs/index-<time>.log` (`LOGS_ROOT`, gitignored; the
+  time is to the microsecond, so every run has its own file). It records each document's outcome,
+  full error tracebacks (including those from the worker process), and the names of documents not
+  reached if the run stopped.
 - Other commands: `mi status` (counts per status, lists failed and scanned documents),
   `mi reindex <path>`, `mi show <path>` (prints one document's extraction), and
   `mi people list|suggest|merge|rename`, `mi board <year>` and `mi refresh` (Phase 6).
@@ -518,12 +521,11 @@ update a file, and it doesn't rename existing files or change existing titles.
      from the file, "ehdotus" for a proposed number.
    - **Each file is marked Valmis, Ohitetaan or Korjattavaa.** Ohitetaan wins over Korjattavaa,
      because a skipped file is left out whatever its fields say.
-4. **Confirm.** "Tallenna" files every ready document under its path and stores the confirmed
-   values. Duplicates are left out. Until background indexing exists, the page then says to run
-   `mi index`; with it, the button becomes "Tallenna ja indeksoi".
+4. **Confirm.** "Tallenna ja indeksoi" files every ready document under its path, stores the
+   confirmed values and queues the batch for indexing. Duplicates are left out.
 5. **Index in the background.** The API indexes the filed documents one at a time with the normal
    pipeline (§7). The batch's page (`/lisaa/:batchId`) shows each file's progress. You can leave it
-   and come back.
+   and come back. If indexing stops, the page says why and can queue the batch again.
 
 ### Detection
 
@@ -655,19 +657,29 @@ follow the content even if the file is later moved. They replace what the pipeli
 
 ### Background indexing
 
-- **Before starting a batch,** the worker checks that Ollama responds and Voikko is installed, and the
-  batch page says so if not.
-- **One worker thread in the API** processes confirmed batches one at a time. It uses
-  `indexer.index_paths`, with the per-document time limit and the failure rules of §7, and writes a
-  run log to `data/logs/` like `mi index`.
-- **Only one indexing run at a time on the machine.** The worker, `mi index` and `mi reindex` all
-  take a Postgres advisory lock. A batch waits while the CLI holds it, and its page says so.
-  `mi index` refuses to start while the web app holds it. Without the lock, two runs could process
-  the same file and load the model twice.
-- **If `mi serve` stops mid-run,** the files are already filed and registered as `pending`. The batch
-  page shows them as interrupted, and `mi index` finishes them. Runs aren't resumed automatically.
-  A confirmed batch counts as interrupted when it still has pending documents that the worker is
-  neither running nor has queued.
+- **One worker thread in the API** (`background.IndexWorker`) indexes confirmed batches one at a
+  time, in the order they were saved. It uses `indexer.index_paths`, with the per-document time limit
+  and the failure rules of §7, and writes a run log to `data/logs/` like `mi index`. A batch
+  stopped by the Voikko or Ollama pre-check writes none.
+- **Before starting a batch,** the worker checks that Voikko is installed and Ollama responds. If
+  either doesn't, the batch isn't started, and its page says which.
+- **Only one indexing run at a time on the machine.** The worker, `mi index` and `mi reindex` take a
+  session-level Postgres advisory lock (`indexer.RUN_LOCK`) for the whole run. A batch waits while
+  the CLI holds it, trying again every 5 s, and its page says so. `mi index` refuses to start while
+  the web app holds it. Without the lock, two runs could process the same file and load the model
+  twice.
+- **What the worker is doing is kept in memory:** the batches it has queued, is running or has
+  stopped, and the file being indexed. Everything else comes from `documents`.
+- **Stop reasons:** Ollama not responding (before the batch, or after a failure during it), Voikko
+  missing, `MAX_CONSECUTIVE_FAILURES` documents in a row failing, or an unexpected error, which
+  `mi serve` prints.
+- **If `mi serve` stops mid-run,** the files are already filed and registered as `pending`. Runs
+  aren't resumed automatically. A confirmed batch counts as interrupted when it still has pending
+  documents that the worker is neither running nor has queued. A batch saved before indexing from the
+  app existed counts the same.
+- **Queuing a batch again** ("Jatka indeksointia") indexes its pending files and retries those that
+  failed or timed out. It's offered for a batch that stopped or was interrupted, and, as "Yritä
+  uudelleen", for a finished batch with failed files. `mi index` also finishes a batch's files.
 
 ### Batch page
 
@@ -675,10 +687,12 @@ Once confirmed, `/lisaa/:batchId` shows each file as saved, with its path and th
 left out, with the warnings that left it out, as they were at confirmation. The fields can't be
 changed any more.
 
-With background indexing, it shows each file with its title, path and status: waiting, indexing (with the
-elapsed time), indexed (with a link to the meeting), failed or timed out (with the error), or skipped
-(with the reason). It also shows the estimated time left, at about 90 s per document. It polls the
-API every 5 s while indexing.
+Each filed file also shows how far its indexing has got: waiting, indexing (with the elapsed time),
+indexed (with how long it took and a link to the meeting), no text, failed (with the error) or timed
+out. The header says how the batch is going: queued, waiting for `mi index`, running (with the files
+done and the time left), stopped (with the reason), interrupted, or done. The time left is estimated
+from the average time of the batch's files indexed so far, or at 90 s per document before the first.
+The page reloads the batch every 5 s while the worker has it.
 
 `/lisaa` lists recent batches, so an earlier one can be opened again. An unconfirmed batch can be
 discarded ("Hylkää lisäys") on its page, after a confirmation on the page itself. Unconfirmed batches
@@ -694,7 +708,8 @@ older than 7 days are deleted when the API starts.
 | GET | `/api/uploads/{batch}/files/{file}/pdf` | The staged PDF in preview, the filed one once confirmed |
 | PATCH | `/api/uploads/{batch}/files/{file}` | Change the kind, number, organizing mark or date. Returns the recomputed file |
 | DELETE | `/api/uploads/{batch}/files/{file}` | Remove a file from the batch |
-| POST | `/api/uploads/{batch}/confirm` | File the ready documents and register them as pending; with background indexing, queue them |
+| POST | `/api/uploads/{batch}/confirm` | File the ready documents, register them as pending and queue them for indexing |
+| POST | `/api/uploads/{batch}/index` | Queue a confirmed batch again: its pending files, and those that failed or timed out |
 | DELETE | `/api/uploads/{batch}` | Discard an unconfirmed batch |
 
 - **An upload must start with `%PDF-`** and be at most 50 MB. FastAPI needs the `python-multipart`
@@ -707,6 +722,8 @@ older than 7 days are deleted when the API starts.
   of the files that need fixing; nothing is filed then.
   It also answers 409, with the ids, if a file to be filed has lost its staged copy; removing that file
   lets the rest be confirmed.
+- **Queuing a batch again answers 409** for a batch in preview. It changes nothing for a batch that is
+  queued or running, or that has nothing left to index.
 - **Requests that change something need a custom header** (`X-Meeting-Indexer: 1`), which the app
   always sends. Without it, any web page open in the same browser could post to `127.0.0.1:8000`.
   With it, the browser has to ask the API's permission first, and the API never gives it. The app is
@@ -759,7 +776,7 @@ Each step is usable on its own:
    `mi refresh` also read from where the minutes start, as detection does (§12 "Detection"), so
    e-signed minutes are read from the page after the cover page. Afterwards the page says to run
    `mi index`. ✅
-4. Background indexing, the lock and the batch page's progress.
+4. Background indexing, the lock and the batch page's progress. ✅
 5. Deleting old unconfirmed batches.
 
 ---

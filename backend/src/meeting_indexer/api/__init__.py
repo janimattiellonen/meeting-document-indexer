@@ -17,6 +17,7 @@ from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, ConfigDict, Field
 
 from meeting_indexer import batches, boards, db, people, search
+from meeting_indexer.background import IndexWorker
 from meeting_indexer.config import Settings, get_settings
 from meeting_indexer.llm import MeetingType
 from meeting_indexer.uploads import UploadKind
@@ -179,7 +180,7 @@ def upload_batches(conn: Conn) -> list[batches.BatchSummary]:
 @router.get("/uploads/{batch_id}")
 def upload_batch(request: Request, conn: Conn, batch_id: UUID) -> batches.Batch:
     """The batch's files with their fields, titles, paths, problems and warnings. Once confirmed, where each
-    file was filed, or the warnings that left it out."""
+    file was filed and how far its indexing has got, or the warnings that left it out."""
     return _batch(request, conn, batch_id)
 
 
@@ -216,11 +217,11 @@ def remove_upload_file(request: Request, conn: Conn, batch_id: UUID, file_id: in
 
 @router.post("/uploads/{batch_id}/confirm")
 def confirm_upload_batch(request: Request, conn: Conn, batch_id: UUID) -> batches.Batch:
-    """File the ready documents under DOCS_ROOT and store their confirmed values. Duplicates are left out.
+    """File the ready documents under DOCS_ROOT, store their confirmed values and queue them for indexing.
+    Duplicates are left out.
 
-    The filed documents are registered as pending, for `mi index`. 409 if the batch has been confirmed, and
-    422 while a file that isn't left out needs fixing, and 409 (with the file ids) while a staged copy is
-    missing; nothing is filed then.
+    409 if the batch has been confirmed, and 422 while a file that isn't left out needs fixing, and 409 (with
+    the file ids) while a staged copy is missing; nothing is filed then.
     """
     state = request.app.state
     with _unless_confirmed():
@@ -232,6 +233,21 @@ def confirm_upload_batch(request: Request, conn: Conn, batch_id: UUID) -> batche
             raise HTTPException(409, {"reason": "staged_file_missing", "file_ids": e.file_ids}) from None
     if not found:
         raise HTTPException(404, "batch not found")
+    if batches.filed_paths(conn, batch_id):
+        state.worker.enqueue(batch_id)
+    return _batch(request, conn, batch_id)
+
+
+@router.post("/uploads/{batch_id}/index")
+def index_upload_batch(request: Request, conn: Conn, batch_id: UUID) -> batches.Batch:
+    """Queue a confirmed batch for indexing again: its files still pending, and those that failed or timed
+    out. For a batch that was interrupted or stopped. Nothing changes for a batch that is queued or running,
+    or has nothing left to index. 409 for a batch in preview."""
+    found = _batch(request, conn, batch_id)
+    if found.confirmed_at is None:
+        raise HTTPException(409, {"reason": "not_confirmed"})
+    if any(f.indexing and f.indexing.status not in db.COMPLETED for f in found.files):
+        request.app.state.worker.enqueue(batch_id)
     return _batch(request, conn, batch_id)
 
 
@@ -245,10 +261,12 @@ def discard_upload_batch(request: Request, conn: Conn, batch_id: UUID) -> None:
 
 
 def _batch(request: Request, conn: Conn, batch_id: UUID) -> batches.Batch:
+    worker = request.app.state.worker
+    run = worker.run_of(batch_id)  # before the batch: see IndexWorker.run_of
     found = batches.load_batch(conn, batch_id, request.app.state.docs_root, date.today())
     if found is None:
         raise HTTPException(404, "batch not found")
-    return found
+    return worker.apply(found, run)
 
 
 @contextmanager
@@ -259,16 +277,22 @@ def _unless_confirmed() -> Iterator[None]:
         raise HTTPException(409, "the batch has been confirmed") from None
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, worker: IndexWorker | None = None) -> FastAPI:
+    """worker: tests pass one with a fake model and run it themselves; it is started only if it's left out."""
     settings = settings or get_settings()
     pool = ConnectionPool(
         settings.database_url, min_size=1, max_size=4, kwargs={"autocommit": True}, open=False
     )
+    background = worker is None
+    worker = worker or IndexWorker.for_settings(settings)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         pool.open()
+        if background:
+            worker.start()
         yield
+        worker.stop()
         pool.close()
 
     # No /docs or /redoc: their pages load scripts from a CDN, and the browser would contact it.
@@ -276,5 +300,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.pool = pool
     app.state.docs_root = settings.docs_root.resolve()
     app.state.uploads_root = settings.uploads_root.resolve()
+    app.state.worker = worker
     app.include_router(router)
     return app
