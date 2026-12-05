@@ -706,6 +706,27 @@ def test_a_batch_waits_while_another_indexing_run_holds_the_lock(
     assert reload(client, batch)["indexing"]["state"] == "done"
 
 
+def test_a_run_that_finishes_while_the_batch_is_loaded_is_not_shown_as_interrupted(
+    client: TestClient, worker: IndexWorker, pdf, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    batch = upload(client, pdf(BOARD_4, PAGE_2))
+    confirm(client, batch)
+    load_batch = batches.load_batch
+
+    def loaded_as_the_run_finishes(*args, **kwargs):
+        loaded = load_batch(*args, **kwargs)  # the files are still pending in it
+        worker.run_next()  # and then the run finishes, and the worker forgets it
+        return loaded
+
+    monkeypatch.setattr(batches, "load_batch", loaded_as_the_run_finishes)
+
+    shown = client.get(f"/api/uploads/{batch['id']}").json()
+
+    assert shown["indexing"]["state"] != "interrupted"  # polling goes on, and the next read says done
+    monkeypatch.undo()
+    assert reload(client, batch)["indexing"]["state"] == "done"
+
+
 @pytest.mark.parametrize("missing", ["ollama", "voikko"])
 def test_a_batch_is_not_started_without_ollama_or_voikko_and_can_be_queued_again(
     client: TestClient, worker: IndexWorker, analyzer: FakeAnalyzer, pdf, missing: str

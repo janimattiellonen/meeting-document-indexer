@@ -115,12 +115,18 @@ class IndexWorker:
             self._update(batch_id, state="stopped", reason="error", current=None, current_since=None)
         return True
 
-    def apply(self, batch: Batch) -> Batch:
-        """The batch with what the worker is doing with it: queued, blocked or running, with the file being
-        indexed and those waiting for their turn; or why it stopped. A batch the worker hasn't had since the
-        API started is shown from its documents alone, as batches.load_batch gives it."""
+    def run_of(self, batch_id: UUID) -> BatchRun | None:
+        """What the worker is doing with a batch. Take it before loading the batch and pass it to apply: a run
+        that finishes in between is then still shown as running, which the next poll corrects. Read the other
+        way round, the batch loaded before its last file was indexed would show as interrupted."""
         with self._guard:
-            run = self._runs.get(batch.id)
+            return self._runs.get(batch_id)
+
+    def apply(self, batch: Batch, run: BatchRun | None) -> Batch:
+        """The batch with what the worker is doing with it (run_of): queued,
+        blocked or running, with the file being indexed and those waiting for their turn; or why it stopped. A
+        batch the worker hasn't had since the API started is shown from its documents alone, as
+        batches.load_batch gives it."""
         if run is None or batch.indexing is None:
             return batch
         if run.state == "stopped":

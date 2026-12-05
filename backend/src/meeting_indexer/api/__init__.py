@@ -261,10 +261,12 @@ def discard_upload_batch(request: Request, conn: Conn, batch_id: UUID) -> None:
 
 
 def _batch(request: Request, conn: Conn, batch_id: UUID) -> batches.Batch:
+    worker = request.app.state.worker
+    run = worker.run_of(batch_id)  # before the batch: see IndexWorker.run_of
     found = batches.load_batch(conn, batch_id, request.app.state.docs_root, date.today())
     if found is None:
         raise HTTPException(404, "batch not found")
-    return request.app.state.worker.apply(found)
+    return worker.apply(found, run)
 
 
 @contextmanager
