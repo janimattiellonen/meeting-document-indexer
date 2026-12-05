@@ -696,7 +696,9 @@ The page reloads the batch every 5 s while the worker has it.
 
 `/lisaa` lists recent batches, so an earlier one can be opened again. An unconfirmed batch can be
 discarded ("Hylkää lisäys") on its page, after a confirmation on the page itself. Unconfirmed batches
-older than 7 days are deleted when the API starts.
+uploaded more than 7 days ago are deleted with their staged files when the API starts
+(`batches.delete_old_unconfirmed`). If the database isn't running then, the API starts anyway and
+deletes them at the next start.
 
 ### API
 
@@ -777,7 +779,7 @@ Each step is usable on its own:
    e-signed minutes are read from the page after the cover page. Afterwards the page says to run
    `mi index`. ✅
 4. Background indexing, the lock and the batch page's progress. ✅
-5. Deleting old unconfirmed batches.
+5. Deleting old unconfirmed batches. ✅
 
 ---
 
