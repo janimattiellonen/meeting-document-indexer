@@ -223,7 +223,8 @@ def store(
     if confirmed:
         title, day = confirmed.title, confirmed.meeting_date
         kind = MeetingKind(confirmed.meeting_type, confirmed.meeting_number, confirmed.term_year)
-        if parse_iso_date(meeting.date) != day:
+        read = parse_iso_date(meeting.date)
+        if read and read != day:
             warnings.add(f"the model read the date as {meeting.date!r}; confirmed at upload: {day}")
     else:
         title = clean_title(meeting.title)

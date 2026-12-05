@@ -536,6 +536,19 @@ def test_a_batch_with_a_missing_staged_file_is_not_confirmed(
     assert len(confirm(client, batch)["files"]) == 1
 
 
+@pytest.mark.parametrize("read", [None, "ei päivämäärää"])
+def test_a_date_the_model_did_not_read_is_not_a_different_date(
+    client: TestClient, conn: psycopg.Connection, pdf, docs_root: Path, read: str | None
+) -> None:
+    batch = upload(client, pdf(BOARD_4, PAGE_2))
+    path = docs_root / confirm(client, batch)["files"][0]["rel_path"]
+
+    result = index_file(conn, path, docs_root, FakeAnalyzer(fake_meeting(date=read)), MODEL)
+
+    assert result.status == "indexed"
+    assert not [w for w in result.warnings if "the model read the date" in w]
+
+
 def test_indexing_uses_the_values_confirmed_at_upload(
     client: TestClient, conn: psycopg.Connection, pdf, docs_root: Path
 ) -> None:
