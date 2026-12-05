@@ -376,9 +376,10 @@ One document must never hold up a run, and nothing a run skips may go unrecorded
   - `mi status` lists pending, timed-out, failed and scanned documents. It also compares the
     disk with the database: files not registered yet, files changed since indexing, and files
     that are gone from disk.
-- **Every run writes a log file** to `data/logs/index-<time>.log` (to the microsecond, so every run has its own file) (`LOGS_ROOT`, gitignored). It
-  records each document's outcome, full error tracebacks (including those from the worker process),
-  and the names of documents not reached if the run stopped.
+- **Every run writes a log file** to `data/logs/index-<time>.log` (`LOGS_ROOT`, gitignored; the
+  time is to the microsecond, so every run has its own file). It records each document's outcome,
+  full error tracebacks (including those from the worker process), and the names of documents not
+  reached if the run stopped.
 - Other commands: `mi status` (counts per status, lists failed and scanned documents),
   `mi reindex <path>`, `mi show <path>` (prints one document's extraction), and
   `mi people list|suggest|merge|rename`, `mi board <year>` and `mi refresh` (Phase 6).
@@ -658,7 +659,8 @@ follow the content even if the file is later moved. They replace what the pipeli
 
 - **One worker thread in the API** (`background.IndexWorker`) indexes confirmed batches one at a
   time, in the order they were saved. It uses `indexer.index_paths`, with the per-document time limit
-  and the failure rules of §7, and writes a run log to `data/logs/` like `mi index`; a batch stopped by the Voikko or Ollama pre-check writes none.
+  and the failure rules of §7, and writes a run log to `data/logs/` like `mi index`. A batch
+  stopped by the Voikko or Ollama pre-check writes none.
 - **Before starting a batch,** the worker checks that Voikko is installed and Ollama responds. If
   either doesn't, the batch isn't started, and its page says which.
 - **Only one indexing run at a time on the machine.** The worker, `mi index` and `mi reindex` take a

@@ -123,10 +123,9 @@ class IndexWorker:
             return self._runs.get(batch_id)
 
     def apply(self, batch: Batch, run: BatchRun | None) -> Batch:
-        """The batch with what the worker is doing with it (run_of): queued,
-        blocked or running, with the file being indexed and those waiting for their turn; or why it stopped. A
-        batch the worker hasn't had since the API started is shown from its documents alone, as
-        batches.load_batch gives it."""
+        """The batch with what the worker is doing with it (run, from run_of): queued, blocked or running,
+        with the file being indexed and those waiting for their turn; or why it stopped. A batch the worker
+        hasn't had since the API started is shown from its documents alone, as batches.load_batch gives it."""
         if run is None or batch.indexing is None:
             return batch
         if run.state == "stopped":
