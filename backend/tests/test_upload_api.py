@@ -727,6 +727,20 @@ def test_a_run_that_finishes_while_the_batch_is_loaded_is_not_shown_as_interrupt
     assert reload(client, batch)["indexing"]["state"] == "done"
 
 
+def test_batches_run_back_to_back_each_write_their_own_log(
+    client: TestClient, worker: IndexWorker, pdf, settings: Settings
+) -> None:
+    first = upload(client, pdf(BOARD_4, PAGE_2))
+    confirm(client, first)
+    second = upload(client, pdf(AUTUMN, PAGE_2))
+    confirm(client, second)
+
+    worker.run_next()
+    worker.run_next()
+
+    assert len(list(settings.logs_root.glob("index-*.log"))) == 2
+
+
 @pytest.mark.parametrize("missing", ["ollama", "voikko"])
 def test_a_batch_is_not_started_without_ollama_or_voikko_and_can_be_queued_again(
     client: TestClient, worker: IndexWorker, analyzer: FakeAnalyzer, pdf, missing: str

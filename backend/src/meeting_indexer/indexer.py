@@ -111,7 +111,7 @@ def run_log(logs_root: Path) -> Iterator[Path]:
     """A log file in logs_root for the indexing run in this thread, with every document's outcome and full
     error details. Only this thread's records go in it: in the API, requests are logged from other threads."""
     logs_root.mkdir(parents=True, exist_ok=True)
-    path = logs_root / f"index-{datetime.now():%Y%m%d-%H%M%S}.log"
+    path = logs_root / f"index-{datetime.now():%Y%m%d-%H%M%S-%f}.log"
     handler = logging.FileHandler(path, encoding="utf-8")
     handler.setLevel(logging.INFO)
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
