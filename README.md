@@ -175,6 +175,8 @@ Open **http://127.0.0.1:5180**. The dev server forwards `/api` to the API.
   - **If indexing stops,** for example because Ollama isn't running or `mi serve` was restarted, the
     page says why. **Jatka indeksointia** (continue indexing) then queues the files again, and also
     retries those that failed. `mi index` finishes them too.
+  - **An upload that is never saved** is deleted with its files after 7 days, the next time `mi serve`
+    starts.
 
 The extracted data can contain mistakes. The original document is always the source.
 

@@ -4,12 +4,13 @@ All names and content are invented.
 """
 
 import hashlib
+import logging
 import threading
 import time
 from collections.abc import Callable, Iterator
 from datetime import date
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import psycopg
 import pytest
@@ -416,6 +417,43 @@ def test_files_can_be_removed_and_a_batch_discarded(client: TestClient, pdf, upl
     assert client.get(url).status_code == 404
     assert not (uploads_root / batch["id"]).exists()
     assert client.delete(url).status_code == 404
+
+
+def test_batches_left_in_preview_for_over_7_days_are_deleted_when_the_api_starts(
+    client: TestClient,
+    conn: psycopg.Connection,
+    pdf,
+    settings: Settings,
+    worker: IndexWorker,
+    uploads_root: Path,
+) -> None:
+    old = upload(client, pdf("Syyskokouksen pöytäkirja 7.11.2026"))
+    recent = upload(client, pdf("Kevätkokouksen pöytäkirja 21.4.2026"))
+    saved = confirm(client, upload(client, pdf(BOARD_4, PAGE_2)))
+    for batch, age in ((old, "8 days"), (recent, "6 days"), (saved, "8 days")):
+        conn.execute(
+            "UPDATE upload_batches SET created_at = now() - %s::interval WHERE id = %s",
+            (age, UUID(batch["id"])),
+        )
+
+    with TestClient(create_app(settings, worker), headers=APP_HEADER) as restarted:
+        assert restarted.get(f"/api/uploads/{old['id']}").status_code == 404
+        assert [b["id"] for b in restarted.get("/api/uploads").json()] == [recent["id"], saved["id"]]
+        assert reload(restarted, saved)["files"][0]["rel_path"] == "2026/4-2026/4_2026 Pöytäkirja.pdf"
+
+    assert not (uploads_root / old["id"]).exists()
+    assert (uploads_root / recent["id"]).is_dir()
+
+
+def test_the_api_starts_while_the_database_is_down(
+    settings: Settings, worker: IndexWorker, caplog: pytest.LogCaptureFixture
+) -> None:
+    down = settings.model_copy(update={"database_url": "postgresql://nobody@127.0.0.1:1/none"})
+
+    with caplog.at_level(logging.WARNING), TestClient(create_app(down, worker)) as started:
+        assert started.get("/api/health").json() == {"ok": True}
+
+    assert "old unconfirmed uploads were not deleted" in caplog.text
 
 
 def test_a_confirmed_batch_can_no_longer_be_changed(
