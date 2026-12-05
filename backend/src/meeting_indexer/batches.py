@@ -126,6 +126,14 @@ class NotReady(Exception):
         self.file_ids = file_ids
 
 
+class StagedFileMissing(Exception):
+    """A file to be filed has no staged copy any more. Nothing is filed then."""
+
+    def __init__(self, file_ids: list[int]) -> None:
+        super().__init__(f"the staged files of {file_ids} are missing")
+        self.file_ids = file_ids
+
+
 def staged_path(uploads_root: Path, batch_id: UUID, file_id: int) -> Path:
     return uploads_root / str(batch_id) / f"{file_id}.pdf"
 
@@ -213,7 +221,8 @@ def confirm_batch(
     The checks run once more first, so a file indexed or filed by another batch meanwhile is left out. A file
     is written only where nothing is yet, and left out with a warning if something has appeared there. Each
     filed document is registered as pending for `mi index`, and the staged copies are deleted. Raises
-    BatchConfirmed, and NotReady while a file that isn't left out needs fixing.
+    BatchConfirmed, NotReady while a file that isn't left out needs fixing, and StagedFileMissing while a file
+    to be filed has lost its staged copy.
     """
     created: list[Path] = []
     try:
@@ -225,6 +234,12 @@ def confirm_batch(
             checked = _check(conn, batch_id, stored, docs_root, today)
             if unfixed := [f.id for f in checked if not f.ready and not any(w.skips for w in f.warnings)]:
                 raise NotReady(unfixed)
+            if lost := [
+                f.id
+                for f, result in zip(stored, checked, strict=True)
+                if result.ready and not staged_path(uploads_root, batch_id, f.id).is_file()
+            ]:
+                raise StagedFileMissing(lost)
             for f, result in zip(stored, checked, strict=True):
                 skipped = [w for w in result.warnings if w.skips]
                 filed = filing(f.fields, today) if result.ready else None

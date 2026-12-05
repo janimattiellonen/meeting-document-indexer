@@ -705,6 +705,8 @@ older than 7 days are deleted when the API starts.
   the field, and resending a value the app read earlier can undo a change it made a moment ago.
 - **The confirmation answers 409** if the batch has already been confirmed, and **422** with the ids
   of the files that need fixing; nothing is filed then.
+  It also answers 409, with the ids, if a file to be filed has lost its staged copy; removing that file
+  lets the rest be confirmed.
 - **Requests that change something need a custom header** (`X-Meeting-Indexer: 1`), which the app
   always sends. Without it, any web page open in the same browser could post to `127.0.0.1:8000`.
   With it, the browser has to ask the API's permission first, and the API never gives it. The app is

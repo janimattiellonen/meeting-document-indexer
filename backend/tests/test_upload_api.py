@@ -515,6 +515,27 @@ def test_a_failed_confirmation_leaves_nothing_filed(
     assert len(list((uploads_root / batch["id"]).iterdir())) == 2
 
 
+def test_a_batch_with_a_missing_staged_file_is_not_confirmed(
+    client: TestClient, conn: psycopg.Connection, pdf, docs_root: Path, uploads_root: Path
+) -> None:
+    batch = upload(client, pdf(BOARD_4), pdf("Syyskokouksen pöytäkirja 7.11.2026"))
+    lost = batch["files"][1]
+    (uploads_root / batch["id"] / f"{lost['id']}.pdf").unlink()
+
+    response = client.post(f"/api/uploads/{batch['id']}/confirm")
+
+    assert (response.status_code, response.json()["detail"]) == (
+        409,
+        {"reason": "staged_file_missing", "file_ids": [lost["id"]]},
+    )
+    assert files_under(docs_root) == []
+    assert conn.execute("SELECT count(*) FROM confirmed_meetings").fetchone() == (0,)
+    assert client.get(f"/api/uploads/{batch['id']}").json()["confirmed_at"] is None
+    # Removing the broken file lets the rest be confirmed.
+    client.delete(f"/api/uploads/{batch['id']}/files/{lost['id']}")
+    assert len(confirm(client, batch)["files"]) == 1
+
+
 def test_indexing_uses_the_values_confirmed_at_upload(
     client: TestClient, conn: psycopg.Connection, pdf, docs_root: Path
 ) -> None:

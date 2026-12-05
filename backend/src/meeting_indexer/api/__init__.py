@@ -219,7 +219,8 @@ def confirm_upload_batch(request: Request, conn: Conn, batch_id: UUID) -> batche
     """File the ready documents under DOCS_ROOT and store their confirmed values. Duplicates are left out.
 
     The filed documents are registered as pending, for `mi index`. 409 if the batch has been confirmed, and
-    422 while a file that isn't left out needs fixing; nothing is filed then.
+    422 while a file that isn't left out needs fixing, and 409 (with the file ids) while a staged copy is
+    missing; nothing is filed then.
     """
     state = request.app.state
     with _unless_confirmed():
@@ -227,6 +228,8 @@ def confirm_upload_batch(request: Request, conn: Conn, batch_id: UUID) -> batche
             found = batches.confirm_batch(conn, state.uploads_root, state.docs_root, batch_id, date.today())
         except batches.NotReady as e:
             raise HTTPException(422, {"reason": "not_ready", "file_ids": e.file_ids}) from None
+        except batches.StagedFileMissing as e:
+            raise HTTPException(409, {"reason": "staged_file_missing", "file_ids": e.file_ids}) from None
     if not found:
         raise HTTPException(404, "batch not found")
     return _batch(request, conn, batch_id)
