@@ -10,7 +10,7 @@ import hashlib
 import logging
 import shutil
 from dataclasses import asdict, dataclass, replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, BinaryIO, Literal
 from uuid import UUID, uuid4
@@ -38,6 +38,8 @@ log = logging.getLogger(__name__)
 
 MAX_FILE_BYTES = 50 * 1024 * 1024
 PDF_SIGNATURE = b"%PDF-"
+# A batch left in preview this long is deleted when the API starts (delete_old_unconfirmed).
+UNCONFIRMED_KEPT = timedelta(days=7)
 # Reading the opening pages takes well under a second, but a malformed PDF can hang PyMuPDF.
 READ_SECONDS = 30
 # Held while a batch is confirmed, so that two batches with the same file or meeting can't both file it.
@@ -382,6 +384,21 @@ def discard_batch(conn: psycopg.Connection, uploads_root: Path, batch_id: UUID) 
         conn.execute("DELETE FROM upload_batches WHERE id = %s", (batch_id,))
     shutil.rmtree(uploads_root / str(batch_id), ignore_errors=True)
     return True
+
+
+def delete_old_unconfirmed(conn: psycopg.Connection, uploads_root: Path) -> list[UUID]:
+    """Delete the batches still in preview that were uploaded more than UNCONFIRMED_KEPT ago, with their
+    staged files. Returns their ids.
+
+    A batch being confirmed meanwhile is kept: the delete waits for the confirmation's lock on the batch,
+    and then finds it confirmed."""
+    rows = conn.execute(
+        "DELETE FROM upload_batches WHERE confirmed_at IS NULL AND created_at < now() - %s RETURNING id",
+        (UNCONFIRMED_KEPT,),
+    ).fetchall()
+    for (batch_id,) in rows:
+        shutil.rmtree(uploads_root / str(batch_id), ignore_errors=True)
+    return [batch_id for (batch_id,) in rows]
 
 
 def file_pdf(

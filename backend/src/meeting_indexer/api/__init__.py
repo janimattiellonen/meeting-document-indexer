@@ -1,5 +1,6 @@
 """HTTP API for the frontend. Binds to 127.0.0.1 only (see cli.serve)."""
 
+import logging
 import mimetypes
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
@@ -21,6 +22,8 @@ from meeting_indexer.background import IndexWorker
 from meeting_indexer.config import Settings, get_settings
 from meeting_indexer.llm import MeetingType
 from meeting_indexer.uploads import UploadKind
+
+log = logging.getLogger(__name__)
 
 # Sent by the app with every request that changes something; see require_app_header.
 APP_HEADER = "X-Meeting-Indexer"
@@ -277,6 +280,20 @@ def _unless_confirmed() -> Iterator[None]:
         raise HTTPException(409, "the batch has been confirmed") from None
 
 
+def _delete_old_uploads(database_url: str, uploads_root: Path) -> None:
+    """Delete the batches left in preview for longer than batches.UNCONFIRMED_KEPT. The API still starts if
+    this fails, for example while the database isn't running; they are then deleted at the next start."""
+    try:
+        with db.connect(database_url) as conn:
+            deleted = batches.delete_old_unconfirmed(conn, uploads_root)
+    except psycopg.Error as e:
+        log.warning("old unconfirmed uploads were not deleted: %s", e)
+        return
+    if deleted:
+        days = batches.UNCONFIRMED_KEPT.days
+        log.info("deleted %d uploads left unconfirmed for over %d days", len(deleted), days)
+
+
 def create_app(settings: Settings | None = None, worker: IndexWorker | None = None) -> FastAPI:
     """worker: tests pass one with a fake model and run it themselves; it is started only if it's left out."""
     settings = settings or get_settings()
@@ -285,10 +302,12 @@ def create_app(settings: Settings | None = None, worker: IndexWorker | None = No
     )
     background = worker is None
     worker = worker or IndexWorker.for_settings(settings)
+    uploads_root = settings.uploads_root.resolve()
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         pool.open()
+        _delete_old_uploads(settings.database_url, uploads_root)
         if background:
             worker.start()
         yield
@@ -299,7 +318,7 @@ def create_app(settings: Settings | None = None, worker: IndexWorker | None = No
     app = FastAPI(title="Meeting indexer", lifespan=lifespan, docs_url=None, redoc_url=None)
     app.state.pool = pool
     app.state.docs_root = settings.docs_root.resolve()
-    app.state.uploads_root = settings.uploads_root.resolve()
+    app.state.uploads_root = uploads_root
     app.state.worker = worker
     app.include_router(router)
     return app
