@@ -208,7 +208,7 @@ export interface paths {
         /**
          * Upload Batch
          * @description The batch's files with their fields, titles, paths, problems and warnings. Once confirmed, where each
-         *     file was filed, or the warnings that left it out.
+         *     file was filed and how far its indexing has got, or the warnings that left it out.
          */
         get: operations["upload_batch_api_uploads__batch_id__get"];
         put?: never;
@@ -275,12 +275,35 @@ export interface paths {
         put?: never;
         /**
          * Confirm Upload Batch
-         * @description File the ready documents under DOCS_ROOT and store their confirmed values. Duplicates are left out.
+         * @description File the ready documents under DOCS_ROOT, store their confirmed values and queue them for indexing.
+         *     Duplicates are left out.
          *
-         *     The filed documents are registered as pending, for `mi index`. 409 if the batch has been confirmed, and
-         *     422 while a file that isn't left out needs fixing; nothing is filed then.
+         *     409 if the batch has been confirmed, and 422 while a file that isn't left out needs fixing, and 409 (with
+         *     the file ids) while a staged copy is missing; nothing is filed then.
          */
         post: operations["confirm_upload_batch_api_uploads__batch_id__confirm_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/uploads/{batch_id}/index": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Index Upload Batch
+         * @description Queue a confirmed batch for indexing again: its files still pending, and those that failed or timed
+         *     out. For a batch that was interrupted or stopped. Nothing changes for a batch that is queued or running,
+         *     or has nothing left to index. 409 for a batch in preview.
+         */
+        post: operations["index_upload_batch_api_uploads__batch_id__index_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -320,6 +343,7 @@ export interface components {
             confirmed_at: string | null;
             /** Files */
             files: components["schemas"]["BatchFile"][];
+            indexing: components["schemas"]["BatchIndexing"] | null;
         };
         /** BatchFile */
         BatchFile: {
@@ -343,6 +367,17 @@ export interface components {
             warnings: components["schemas"]["UploadWarning"][];
             /** Ready */
             ready: boolean;
+            indexing: components["schemas"]["FileIndexing"] | null;
+        };
+        /** BatchIndexing */
+        BatchIndexing: {
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "queued" | "blocked" | "running" | "stopped" | "interrupted" | "done";
+            /** Reason */
+            reason: ("ollama" | "voikko" | "failures" | "error") | null;
         };
         /** BatchSummary */
         BatchSummary: {
@@ -434,6 +469,17 @@ export interface components {
             number?: string | null;
             /** Organizing */
             organizing?: boolean;
+        };
+        /** FileIndexing */
+        FileIndexing: {
+            /** Status */
+            status: ("pending" | "indexed" | "no_text" | "failed" | "timed_out") | ("waiting" | "indexing");
+            /** Meeting Id */
+            meeting_id: number | null;
+            /** Error */
+            error: string | null;
+            /** Seconds */
+            seconds: number | null;
         };
         /** HTTPValidationError */
         HTTPValidationError: {
@@ -1148,6 +1194,37 @@ export interface operations {
         };
     };
     confirm_upload_batch_api_uploads__batch_id__confirm_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                batch_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Batch"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    index_upload_batch_api_uploads__batch_id__index_post: {
         parameters: {
             query?: never;
             header?: never;

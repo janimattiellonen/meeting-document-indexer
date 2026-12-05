@@ -1,19 +1,28 @@
 import { describe, expect, it } from "vitest";
 
-import type { BatchFile, UploadWarning } from "~/api/client";
+import type { Batch, BatchFile, BatchIndexing, FileIndexing, UploadWarning } from "~/api/client";
 
 import {
+  canResume,
   changeErrorMessage,
   chosenFiles,
   confirmErrorMessage,
   fieldHint,
   fileCount,
   fileStatus,
+  formatSeconds,
+  indexErrorMessage,
+  indexingNote,
+  indexingSummary,
   isBatchId,
+  isIndexing,
   pageCount,
   parseFileChanges,
+  resumeLabel,
   saveBlocker,
   statusSummary,
+  timeLeft,
+  timeLeftText,
   uploadErrorMessage,
   warningMessage,
 } from "./uploads";
@@ -33,7 +42,27 @@ function batchFile(overrides: Partial<BatchFile> = {}): BatchFile {
     problems: [],
     warnings: [],
     ready: true,
+    indexing: null,
     ...overrides,
+  };
+}
+
+function indexing(status: FileIndexing["status"], overrides: Partial<FileIndexing> = {}): FileIndexing {
+  return { status, meeting_id: null, error: null, seconds: null, ...overrides };
+}
+
+/** A saved batch whose filed files have these indexing statuses. */
+function savedBatch(
+  state: BatchIndexing["state"],
+  files: FileIndexing[],
+  reason: BatchIndexing["reason"] = null,
+): Batch {
+  return {
+    id: "abc",
+    created_at: "2031-01-01T00:00:00Z",
+    confirmed_at: "2031-01-01T00:05:00Z",
+    files: files.map((file, n) => batchFile({ id: n + 1, indexing: file })),
+    indexing: { state, reason },
   };
 }
 
@@ -224,5 +253,131 @@ describe("confirmErrorMessage", () => {
 describe("changeErrorMessage", () => {
   it("explains a confirmed batch", () => {
     expect(changeErrorMessage(409)).toBe("Lisäys on jo tallennettu, joten sitä ei voi enää muuttaa.");
+  });
+});
+
+describe("isIndexing", () => {
+  it("is true while the worker has the batch", () => {
+    expect(isIndexing(savedBatch("queued", [indexing("waiting")]))).toBe(true);
+    expect(isIndexing(savedBatch("blocked", [indexing("waiting")]))).toBe(true);
+    expect(isIndexing(savedBatch("running", [indexing("indexing")]))).toBe(true);
+    expect(isIndexing(savedBatch("done", [indexing("indexed")]))).toBe(false);
+    expect(isIndexing({ ...savedBatch("done", []), indexing: null })).toBe(false);
+  });
+});
+
+describe("canResume", () => {
+  it("offers to continue a stopped or interrupted batch, or to retry the files that failed", () => {
+    expect(canResume(savedBatch("interrupted", [indexing("indexed"), indexing("pending")]))).toBe(true);
+    expect(canResume(savedBatch("stopped", [indexing("pending")], "ollama"))).toBe(true);
+    expect(canResume(savedBatch("done", [indexing("indexed"), indexing("timed_out")]))).toBe(true);
+  });
+
+  it("offers nothing while the worker has the batch, or when everything is indexed", () => {
+    expect(canResume(savedBatch("running", [indexing("failed"), indexing("indexing")]))).toBe(false);
+    expect(canResume(savedBatch("done", [indexing("indexed"), indexing("no_text")]))).toBe(false);
+  });
+});
+
+describe("resumeLabel", () => {
+  it("continues while files are pending, and retries when only failed ones are left", () => {
+    expect(resumeLabel(savedBatch("interrupted", [indexing("failed"), indexing("pending")]))).toBe(
+      "Jatka indeksointia",
+    );
+    expect(resumeLabel(savedBatch("done", [indexing("failed")]))).toBe("Yritä uudelleen");
+  });
+});
+
+describe("indexingSummary", () => {
+  it("shows the progress and the time left while running", () => {
+    const batch = savedBatch("running", [
+      indexing("indexed", { seconds: 100 }),
+      indexing("indexing", { seconds: 40 }),
+      indexing("waiting"),
+    ]);
+    expect(indexingSummary(batch)).toBe("Indeksoidaan: 1/3 valmiina, noin 3 min jäljellä.");
+  });
+
+  it("explains why the batch waits or stopped", () => {
+    expect(indexingSummary(savedBatch("blocked", [indexing("waiting")]))).toBe(
+      "Odottaa, että komentoriviltä käynnistetty indeksointi (mi index) päättyy.",
+    );
+    expect(indexingSummary(savedBatch("stopped", [indexing("pending")], "ollama"))).toBe(
+      "Indeksointi pysähtyi, koska Ollama ei vastaa. Käynnistä Ollama ja jatka sitten indeksointia.",
+    );
+  });
+
+  it("counts the files that failed once done", () => {
+    expect(indexingSummary(savedBatch("done", [indexing("indexed"), indexing("no_text")]))).toBe(
+      "Kaikki tallennetut tiedostot on indeksoitu.",
+    );
+    expect(indexingSummary(savedBatch("done", [indexing("indexed"), indexing("failed")]))).toBe(
+      "Indeksointi on valmis, mutta 1 tiedosto epäonnistui.",
+    );
+  });
+
+  it("is null for a batch with nothing filed", () => {
+    expect(indexingSummary({ ...savedBatch("done", []), indexing: null })).toBeNull();
+  });
+});
+
+describe("timeLeft", () => {
+  it("estimates 90 s per document until one is indexed", () => {
+    expect(timeLeft([indexing("indexing", { seconds: 30 }), indexing("waiting")])).toBe(60 + 90);
+  });
+
+  it("uses the average of the files indexed so far", () => {
+    const files = [
+      indexing("indexed", { seconds: 100 }),
+      indexing("indexed", { seconds: 200 }),
+      indexing("waiting"),
+    ];
+    expect(timeLeft(files)).toBe(150);
+  });
+
+  it("counts nothing for a file taking longer than the average", () => {
+    expect(timeLeft([indexing("indexing", { seconds: 200 })])).toBe(0);
+  });
+});
+
+describe("timeLeftText", () => {
+  it("rounds to minutes", () => {
+    expect(timeLeftText(30)).toBe("alle minuutti jäljellä");
+    expect(timeLeftText(150)).toBe("noin 3 min jäljellä");
+  });
+});
+
+describe("formatSeconds", () => {
+  it("shows minutes and seconds", () => {
+    expect(formatSeconds(45.4)).toBe("45 s");
+    expect(formatSeconds(80)).toBe("1 min 20 s");
+  });
+});
+
+describe("indexingNote", () => {
+  it("tells how long indexing took or has taken", () => {
+    expect(indexingNote(indexing("indexing", { seconds: 80 }))).toBe("Indeksointi on kestänyt 1 min 20 s.");
+    expect(indexingNote(indexing("indexed", { seconds: 92, meeting_id: 7 }))).toBe(
+      "Indeksointi kesti 1 min 32 s.",
+    );
+  });
+
+  it("explains a failure", () => {
+    expect(indexingNote(indexing("failed", { error: "RuntimeError: boom" }))).toBe(
+      "Indeksointi epäonnistui: RuntimeError: boom",
+    );
+    expect(indexingNote(indexing("timed_out"))).toBe("Indeksointi ei valmistunut aikarajassa.");
+  });
+
+  it("adds nothing while waiting", () => {
+    expect(indexingNote(indexing("waiting"))).toBeNull();
+    expect(indexingNote(indexing("pending"))).toBeNull();
+  });
+});
+
+describe("indexErrorMessage", () => {
+  it("explains a batch that isn't saved yet", () => {
+    expect(indexErrorMessage(409)).toBe("Lisäystä ei ole vielä tallennettu.");
+    expect(indexErrorMessage(500)).toBe("Indeksoinnin käynnistys ei onnistunut (virhe 500).");
   });
 });

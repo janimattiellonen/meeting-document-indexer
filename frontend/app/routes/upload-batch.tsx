@@ -1,9 +1,18 @@
-import { type KeyboardEvent, type ReactNode, useState } from "react";
-import { Form, Link, redirect, useFetcher, useFetchers, useNavigation } from "react-router";
+import { type KeyboardEvent, type ReactNode, useEffect, useState } from "react";
+import { Form, Link, redirect, useFetcher, useFetchers, useNavigation, useRevalidator } from "react-router";
 
-import { api, type Batch, type BatchFile, orThrow, type UploadWarning, uploadPdfUrl } from "~/api/client";
+import {
+  api,
+  type Batch,
+  type BatchFile,
+  type FileIndexing,
+  orThrow,
+  type UploadWarning,
+  uploadPdfUrl,
+} from "~/api/client";
 import { formatDateTime } from "~/lib/format";
 import {
+  canResume,
   changeErrorMessage,
   confirmErrorMessage,
   FILE_STATUSES,
@@ -11,10 +20,17 @@ import {
   fieldHint,
   fileCount,
   fileStatus,
+  INDEXING_STATUSES,
+  indexErrorMessage,
+  indexingNote,
+  indexingSummary,
+  type IndexingStatus,
   isBatchId,
+  isIndexing,
   pageCount,
   parseFileChanges,
   problemMessage,
+  resumeLabel,
   saveBlocker,
   statusSummary,
   UPLOAD_KINDS,
@@ -38,11 +54,17 @@ export async function clientLoader({ params }: Route.ClientLoaderArgs) {
   return { batch: orThrow(response) };
 }
 
-// The file forms and the save and discard buttons post here. The loader then reloads the whole batch, because
-// a change to one file can change another's warnings or suggested number.
+// The file forms and the save, discard and resume buttons post here. The loader then reloads the whole batch,
+// because a change to one file can change another's warnings or suggested number.
 export async function clientAction({ params, request }: Route.ClientActionArgs) {
   const formData = await request.formData();
   const intent = formData.get("intent");
+  if (intent === "index") {
+    const { response } = await api.POST("/api/uploads/{batch_id}/index", {
+      params: { path: { batch_id: params.batchId } },
+    });
+    return response.ok ? null : { error: indexErrorMessage(response.status) };
+  }
   if (intent === "confirm") {
     const { response, error } = await api.POST("/api/uploads/{batch_id}/confirm", {
       params: { path: { batch_id: params.batchId } },
@@ -90,6 +112,8 @@ function BatchPage(props: BatchPageProps) {
   const selected = files.find((file) => file.id === selectedId) ?? files.at(0);
   const confirmedAt = props.batch.confirmed_at;
   const editable = confirmedAt === null;
+  const summary = indexingSummary(props.batch);
+  useReloadWhile(isIndexing(props.batch));
 
   return (
     <div className="space-y-6">
@@ -107,12 +131,14 @@ function BatchPage(props: BatchPageProps) {
           {confirmedAt === null ? (
             <p className="mt-1 text-sm text-stone-500">
               {saveBlocker(files) ??
-                "Valmiit tiedostot tallennetaan pöytäkirjakansioon. Ohitettavia ei tallenneta."}
+                "Valmiit tiedostot tallennetaan pöytäkirjakansioon ja indeksoidaan. Ohitettavia ei tallenneta."}
             </p>
           ) : (
-            <p className="mt-1 text-sm text-stone-500">
-              Tallennettu {formatDateTime(confirmedAt)}. Tiedostot näkyvät haussa, kun ne on indeksoitu
-              komennolla <code className="text-stone-700 dark:text-stone-300">mi index</code>.
+            <p className="mt-1 text-sm text-stone-500">Tallennettu {formatDateTime(confirmedAt)}.</p>
+          )}
+          {summary && (
+            <p role="status" className="mt-1 text-sm">
+              {summary}
             </p>
           )}
         </div>
@@ -122,6 +148,7 @@ function BatchPage(props: BatchPageProps) {
             <SaveButton files={files} />
           </div>
         )}
+        {canResume(props.batch) && <ResumeButton label={resumeLabel(props.batch)} />}
       </header>
       {props.error && (
         <p role="alert" className="text-red-700 dark:text-red-400">
@@ -169,12 +196,43 @@ function SaveButton(props: SaveButtonProps) {
         name="intent"
         value="confirm"
         disabled={saveBlocker(props.files) !== null || changing || saving}
-        className="rounded-md bg-stone-900 px-4 py-1.5 text-sm font-medium text-white hover:bg-stone-700 disabled:opacity-50 dark:bg-stone-100 dark:text-stone-900 dark:hover:bg-stone-300"
+        className={primaryButton}
       >
-        {saving ? "Tallennetaan…" : "Tallenna"}
+        {saving ? "Tallennetaan…" : "Tallenna ja indeksoi"}
       </button>
     </Form>
   );
+}
+
+type ResumeButtonProps = {
+  label: string;
+};
+
+/** Queues the batch for indexing again: after a stop or a restart, or to retry the files that failed. */
+function ResumeButton(props: ResumeButtonProps) {
+  const navigation = useNavigation();
+  const queuing = navigation.formData?.get("intent") === "index";
+
+  return (
+    <Form method="post">
+      <button type="submit" name="intent" value="index" disabled={queuing} className={primaryButton}>
+        {props.label}
+      </button>
+    </Form>
+  );
+}
+
+/** Reloads the batch every 5 s while the worker has it, so the page shows how indexing is going. */
+function useReloadWhile(active: boolean) {
+  const { revalidate } = useRevalidator();
+
+  useEffect(() => {
+    if (!active) {
+      return;
+    }
+    const timer = setInterval(() => void revalidate(), RELOAD_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, [active, revalidate]);
 }
 
 function DiscardButton() {
@@ -265,7 +323,11 @@ function FileCard(props: FileCardProps) {
         >
           {props.file.original_name}
         </button>
-        <StatusBadge status={fileStatus(props.file, !props.editable)} />
+        {props.file.indexing ? (
+          <IndexingBadge status={props.file.indexing.status} />
+        ) : (
+          <StatusBadge status={fileStatus(props.file, !props.editable)} />
+        )}
       </div>
       <p className="mt-0.5 text-xs text-stone-500">
         {props.file.page_count === null ? "Sivumäärä ei tiedossa" : pageCount(props.file.page_count)}
@@ -341,6 +403,7 @@ function FileCard(props: FileCardProps) {
         <dt className="text-stone-500">Polku</dt>
         <dd className="break-all">{props.file.rel_path ?? "–"}</dd>
       </dl>
+      {props.file.indexing && <IndexingNote indexing={props.file.indexing} />}
 
       {props.file.problems.length > 0 && (
         <ul className="mt-3 space-y-1 text-sm text-red-700 dark:text-red-400">
@@ -385,6 +448,47 @@ function StatusBadge(props: StatusBadgeProps) {
     <span className={`shrink-0 rounded-full px-2 py-0.5 text-xs font-medium ${STATUS_STYLES[props.status]}`}>
       {FILE_STATUSES[props.status]}
     </span>
+  );
+}
+
+type IndexingBadgeProps = {
+  status: IndexingStatus;
+};
+
+function IndexingBadge(props: IndexingBadgeProps) {
+  return (
+    <span
+      className={`shrink-0 rounded-full px-2 py-0.5 text-xs font-medium ${INDEXING_STYLES[props.status]}`}
+    >
+      {INDEXING_STATUSES[props.status]}
+    </span>
+  );
+}
+
+type IndexingNoteProps = {
+  indexing: FileIndexing;
+};
+
+/** How long indexing took or has taken, with a link to the meeting once indexed, or why it failed. */
+function IndexingNote(props: IndexingNoteProps) {
+  const note = indexingNote(props.indexing);
+  const meetingId = props.indexing.meeting_id;
+  const failed = props.indexing.status === "failed" || props.indexing.status === "timed_out";
+
+  if (note === null && meetingId === null) {
+    return null;
+  }
+  return (
+    <p
+      className={`mt-3 text-sm ${failed ? "text-red-700 dark:text-red-400" : "text-stone-600 dark:text-stone-400"}`}
+    >
+      {note}{" "}
+      {meetingId !== null && (
+        <Link to={`/kokoukset/${meetingId}`} className="underline">
+          Avaa kokous
+        </Link>
+      )}
+    </p>
   );
 }
 
@@ -493,8 +597,13 @@ function blurOnEnter(e: KeyboardEvent<HTMLInputElement>) {
   }
 }
 
+// While the worker has the batch. Indexing a document takes about 90 s, so this is often enough.
+const RELOAD_INTERVAL_MS = 5000;
+
 const input =
   "mt-1 block w-full rounded-md border border-stone-300 bg-white px-2 py-1.5 disabled:opacity-60 dark:border-stone-700 dark:bg-stone-900";
+const primaryButton =
+  "rounded-md bg-stone-900 px-4 py-1.5 text-sm font-medium text-white hover:bg-stone-700 disabled:opacity-50 dark:bg-stone-100 dark:text-stone-900 dark:hover:bg-stone-300";
 const secondaryButton =
   "rounded-md border border-stone-300 px-3 py-1.5 text-sm font-medium hover:bg-stone-100 dark:border-stone-700 dark:hover:bg-stone-800";
 const STATUS_STYLES: Record<FileStatus, string> = {
@@ -503,4 +612,13 @@ const STATUS_STYLES: Record<FileStatus, string> = {
   fix: "bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-300",
   saved: "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300",
   not_saved: "bg-stone-200 text-stone-700 dark:bg-stone-800 dark:text-stone-300",
+};
+const INDEXING_STYLES: Record<IndexingStatus, string> = {
+  waiting: "bg-stone-200 text-stone-700 dark:bg-stone-800 dark:text-stone-300",
+  indexing: "bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-300",
+  indexed: "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300",
+  no_text: "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300",
+  failed: "bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-300",
+  timed_out: "bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-300",
+  pending: "bg-stone-200 text-stone-700 dark:bg-stone-800 dark:text-stone-300",
 };
