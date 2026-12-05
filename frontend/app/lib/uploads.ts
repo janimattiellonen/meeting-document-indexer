@@ -150,7 +150,11 @@ export function uploadErrorMessage(status: number, error: unknown): string {
   return `Tiedostojen lähetys ei onnistunut (virhe ${status}).`;
 }
 
-export function confirmErrorMessage(status: number): string {
+/** Why the confirmation failed. A 409 is either a batch already saved or a file that has lost its staged copy. */
+export function confirmErrorMessage(status: number, error?: unknown): string {
+  if (status === 409 && hasReason(error, "staged_file_missing")) {
+    return "Joidenkin tiedostojen esikatselukopio puuttuu. Poista ne ja tallenna uudelleen.";
+  }
   switch (status) {
     case 404:
       return "Lisäystä ei enää ole.";
@@ -197,6 +201,18 @@ const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 function isUploadKind(value: string): value is UploadKind {
   // hasOwn, not `in`: "toString" is in every object.
   return Object.hasOwn(UPLOAD_KINDS, value);
+}
+
+function hasReason(error: unknown, reason: string): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "detail" in error &&
+    typeof error.detail === "object" &&
+    error.detail !== null &&
+    "reason" in error.detail &&
+    error.detail.reason === reason
+  );
 }
 
 function isRejectedUpload(error: unknown): error is RejectedUpload {

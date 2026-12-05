@@ -44,10 +44,10 @@ export async function clientAction({ params, request }: Route.ClientActionArgs) 
   const formData = await request.formData();
   const intent = formData.get("intent");
   if (intent === "confirm") {
-    const { response } = await api.POST("/api/uploads/{batch_id}/confirm", {
+    const { response, error } = await api.POST("/api/uploads/{batch_id}/confirm", {
       params: { path: { batch_id: params.batchId } },
     });
-    return response.ok ? null : { error: confirmErrorMessage(response.status) };
+    return response.ok ? null : { error: confirmErrorMessage(response.status, error) };
   }
   if (intent === "discard") {
     const { response } = await api.DELETE("/api/uploads/{batch_id}", {

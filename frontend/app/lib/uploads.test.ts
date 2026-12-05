@@ -210,6 +210,15 @@ describe("confirmErrorMessage", () => {
     );
     expect(confirmErrorMessage(500)).toBe("Tallennus ei onnistunut (virhe 500).");
   });
+
+  it("tells a confirmed batch from a file whose staged copy is missing", () => {
+    expect(confirmErrorMessage(409, { detail: "the batch has been confirmed" })).toBe(
+      "Lisäys on jo tallennettu.",
+    );
+    expect(confirmErrorMessage(409, { detail: { reason: "staged_file_missing", file_ids: [2] } })).toBe(
+      "Joidenkin tiedostojen esikatselukopio puuttuu. Poista ne ja tallenna uudelleen.",
+    );
+  });
 });
 
 describe("changeErrorMessage", () => {
