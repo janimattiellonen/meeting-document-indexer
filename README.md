@@ -115,7 +115,9 @@ uv run mi status         # what's indexed, pending, failed, timed out or scanned
   `mi index --retry-failed`, or `mi reindex <file>`.
 - **When a run stops:** only for problems that aren't about one file, such as Ollama not responding
   or 3 failures in a row. Files it didn't reach stay listed as pending in `mi status`.
-- **Logs:** each run writes one to `data/logs/`.
+- **One run at a time:** `mi index` refuses to start while the web app is indexing uploaded minutes,
+  and the web app waits while `mi index` runs.
+- **Logs:** each run writes one to `data/logs/`, runs started from the web app included.
 - **Scans:** scanned PDFs without a text layer are listed as "no text layer", and they can't be
   searched until OCR is built.
 
@@ -165,10 +167,14 @@ Open **http://127.0.0.1:5180**. The dev server forwards `/api` to the API.
   read from its first page, or from the page after an e-signing cover page. The page proposes a title
   and a path under `data/documents/`. Check them next to the PDF and correct them. Copies of minutes
   already in the index are marked as skipped.
-  - **Tallenna (save)** copies the files into `data/documents/` under those paths. It never replaces
-    an existing file.
-  - **Indexing** isn't started from the app yet: run `mi index` afterwards. It uses the title, type,
-    number and date you checked, not the model's.
+  - **Tallenna ja indeksoi (save and index)** copies the files into `data/documents/` under those
+    paths and indexes them in the background, one at a time. It never replaces an existing file.
+    Indexing uses the title, type, number and date you checked, not the model's.
+  - **Progress:** the page shows each file's status, a link to its meeting once it's indexed, and the
+    time left. You can leave the page and come back. `mi serve` and Ollama must keep running.
+  - **If indexing stops,** for example because Ollama isn't running or `mi serve` was restarted, the
+    page says why. **Jatka indeksointia** (continue indexing) then queues the files again, and also
+    retries those that failed. `mi index` finishes them too.
 
 The extracted data can contain mistakes. The original document is always the source.
 
@@ -202,6 +208,7 @@ Settings live in `.env`; [`.env.example`](.env.example) has every setting with i
 - **Ollama:** `OLLAMA_HOST`.
 - **Models:** `LLM_MODEL` and `EMBED_MODEL`.
 - **Documents folder:** `DOCS_ROOT`, and `UPLOADS_ROOT`, where uploaded minutes wait until they're filed.
+- **Logs:** `LOGS_ROOT`, where each indexing run writes its log.
 - **Time limits:** `DOC_TIME_LIMIT_SECONDS` and `MAX_CONSECUTIVE_FAILURES`.
 
 `DATABASE_URL` and `OLLAMA_HOST` must point to this machine; the backend refuses to start otherwise.
@@ -239,7 +246,6 @@ These are planned in [`docs/PLAN.md`](docs/PLAN.md):
 - the board as elected at the general meetings (the board pages use attendance);
 - answers to questions, with links to the source documents;
 - OCR for scanned documents;
-- indexing saved minutes from the app (for now, run `mi index` after saving them);
 - serving the built web app together with the API, and database backups.
 
 ## Troubleshooting
@@ -251,6 +257,7 @@ These are planned in [`docs/PLAN.md`](docs/PLAN.md):
 | `mi status`: voikko FAIL | `brew install libvoikko` |
 | `mi status`: "… lack base forms; run `mi relemmatize`" | `uv run mi relemmatize` |
 | `mi status`: "… run `mi refresh`" | `uv run mi refresh` |
+| `mi index`: "Another indexing run is in progress" | The web app is indexing uploaded minutes (its page shows the progress), or another `mi index` is running. Try again when it has finished |
 | The same person appears twice (for example a first name alone) | `uv run mi people suggest`, then `uv run mi people merge <keep> <other>` |
 | The web app says the server isn't responding | Start the API: `uv run mi serve` in `backend/` |
 | `pnpm dev`: port 5180 in use | Another app is using it; stop it, or change `server.port` in `frontend/vite.config.ts` |
