@@ -235,11 +235,36 @@ pnpm gen:api                     # after an API change: regenerate app/api/schem
 
 ## Data and backups
 
-- **Originals:** the documents stay in `data/documents/` and are never modified.
+- **Originals:** the documents stay in `data/documents/` and are never modified. Saved uploads are filed
+  there too.
 - **Extracted data:** stored in the Docker volume `meeting-indexer_pgdata`. It survives
   restarts and `docker compose down`, but **`docker compose down -v` deletes it**.
-- **Rebuilding:** everything can be rebuilt from the documents with `mi index`, at the cost of the
-  indexing time. There are no database backups yet.
+- **Rebuilding:** most of the database can be rebuilt from the documents with `mi index`, at the cost of
+  the indexing time. Two things exist only in the database and need a backup:
+  - people merged with `mi people merge` or renamed with `mi people rename`;
+  - the titles, kinds, numbers and dates checked in the upload preview.
+
+**Backups** are database dumps, one file each:
+
+```bash
+scripts/backup.sh                    # data/backups/meeting-indexer-<date-time>.dump
+scripts/backup.sh /Volumes/Backup    # another folder, such as another disk
+```
+
+- Take one after merging people or saving uploads. It takes a second.
+- A dump holds the database only, not the documents.
+- `data/backups/` is on the same disk as everything else, so copy dumps elsewhere too, or keep the
+  folder in Time Machine. Nothing deletes old dumps.
+
+**Restoring** replaces the whole database with a dump, after asking:
+
+```bash
+scripts/restore.sh data/backups/meeting-indexer-2026-12-06-101500.dump
+```
+
+- Stop `mi serve` and `mi index` first. It refuses while anything is connected to the database.
+- A dump that can't be restored leaves the database as it was.
+- Migrations newer than the dump are applied afterwards.
 
 ## Not built yet
 
@@ -248,7 +273,7 @@ These are planned in [`docs/PLAN.md`](docs/PLAN.md):
 - the board as elected at the general meetings (the board pages use attendance);
 - answers to questions, with links to the source documents;
 - OCR for scanned documents;
-- serving the built web app together with the API, and database backups.
+- serving the built web app together with the API.
 
 ## Troubleshooting
 
