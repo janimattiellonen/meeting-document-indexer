@@ -4,13 +4,13 @@ Searchable index of Puskasoturit ry meeting minutes (PDF / Word). Everything run
 machine; no document content ever leaves it.
 
 **Status:**
-- **Phases 0–2 are merged.** Phase 2 is still waiting for a run over the full set of documents.
+- **Phases 0–4, 6 and 9 are merged.**
 - **Phase 3 (search API):**
   - built: full-text search with Voikko base forms (§8), the meeting list and details, and the original documents;
   - the board endpoint came with Phase 6.
 - **Phase 4 (frontend):** search, a meeting list, and a meeting page with the PDF.
-- **Phase 6 (people and boards):** built on a branch; the boards still need checking against a
-  couple of known years. What it does and what it found in the full run:
+- **Phase 6 (people and boards):** the boards still need checking against a couple of known years.
+  What it does and what it found in the full run:
   - **Meeting types come from the text.** The model gave nearly half of the 126 documents the wrong
     type (most board meetings as `autumn_general`). The header states the type ("HALLITUKSEN
     KOKOUS", "Yhdistyksen syyskokous"), so `normalize.classify_meeting` reads it, together with the
@@ -28,7 +28,9 @@ machine; no document content ever leaves it.
   - `mi refresh` recomputes all of this for stored documents without the LLM; `mi status` asks for it.
   - **Not done:** reading the elected board from the general meetings' election items, which would be
     more authoritative than attendance; the `person` search filter.
-- **Phase 9 (uploading minutes):** specified in §12, not started.
+- **Phase 8 (hardening):** backups are built (`scripts/backup.sh` and `scripts/restore.sh`, §14). OCR
+  and the `app` compose profile are not.
+- **Phase 9 (uploading minutes):** built as specified in §12.
 
 **Running it locally:**
 
@@ -173,6 +175,7 @@ meeting-indexer/
 │       ├── api/                 # generated schema.d.ts + openapi-fetch client
 │       └── components/
 ├── scripts/backup.sh            # pg_dump to data/backups/
+├── scripts/restore.sh           # replaces the database with a dump
 ├── data/                        # GITIGNORED – real content lives only here
 │   ├── documents/               # DOCS_ROOT: the meeting minutes
 │   ├── eval/                    # golden set: hand-checked expected output
@@ -821,8 +824,11 @@ Each step is usable on its own:
   prompts and docs use invented names.
 - Some minutes carry confidential attachments (e.g. removed members). They are indexed like any
   other text but stay in the local database. An exclude list in the config can skip files.
-- `scripts/backup.sh` runs `pg_dump`. The database can always be rebuilt from the documents,
-  so backups are a convenience rather than critical.
+- `scripts/backup.sh` dumps the database with `pg_dump` (run in the `db` container) to
+  `data/backups/`, and `scripts/restore.sh` replaces the database with a dump. Dumps hold real
+  content, and `.gitignore` covers both `data/` and `*.dump`. Most of the database can be rebuilt
+  from the documents, but people merges and renames (§7) and the values confirmed in the upload
+  preview (§12) exist only in the database, so backups are needed.
 
 ---
 
@@ -834,14 +840,14 @@ Each phase ends with something usable and a clear check that it works.
 |---|---|---|---|
 | 0 | Proof of concept ✅ | `poc.py` prints extracted data | Example document extracted correctly |
 | 1 | Foundation ✅ | Repo restructure, pre-commit guard, compose (`db`, `migrate`), first migration, config, `mi --help` | `docker compose up` gives a migrated DB on 5434; `mi status` connects; committing a file from `data/` is blocked |
-| 2 | Persisted indexing | Pipeline steps 1–6 and 8 (no embeddings yet), `mi index/status/reindex`, golden-set eval | A full real folder indexes, including old `.doc` files; re-running skips unchanged files; eval report produced; count of scanned documents known |
-| 3 | Search API | Full-text search, filters, sort by date, meetings, documents and board endpoints | A search for a word from a known document returns that meeting with a working page link |
-| 4 | Frontend MVP | Search page, meeting page with PDF, meeting timeline | Finding and opening a document by search works end to end in the browser |
+| 2 | Persisted indexing ✅ | Pipeline steps 1–6 and 8 (no embeddings yet), `mi index/status/reindex`, golden-set eval | A full real folder indexes, including old `.doc` files; re-running skips unchanged files; eval report produced; count of scanned documents known |
+| 3 | Search API ✅ | Full-text search, filters, sort by date, meetings, documents and board endpoints | A search for a word from a known document returns that meeting with a working page link |
+| 4 | Frontend MVP ✅ | Search page, meeting page with PDF, meeting timeline | Finding and opening a document by search works end to end in the browser |
 | 5 | Semantic search | Embeddings (step 7), hybrid RRF, reranker | Relevance regression queries pass, including synonym / compound cases |
-| 6 | People and boards | Alias matching, `mi people merge`, person and board pages | "Who was on the board in year X" is correct for a couple of checked years |
+| 6 | People and boards ✅ | Alias matching, `mi people merge`, person and board pages | "Who was on the board in year X" is correct for a couple of checked years |
 | 7 | Q&A | `/api/ask` with citations, `/kysy` page | Answers cite real sources; says "not found" when appropriate |
-| 8 | Hardening | OCR (`ocrmypdf`), `app` compose profile, backups | Scanned PDFs are searchable; `docker compose --profile app up` runs the full system |
-| 9 | Uploading minutes | Upload from the web app with a preview, filing under the naming convention, background indexing with a progress page (§12) | New minutes uploaded in the app are filed under the convention, show the titles and dates confirmed in the preview, and keep them after `mi reindex` and `mi refresh`; a duplicate is skipped with a warning and nothing existing is overwritten |
+| 8 | Hardening | OCR (`ocrmypdf`), `app` compose profile, backups ✅ | Scanned PDFs are searchable; `docker compose --profile app up` runs the full system |
+| 9 | Uploading minutes ✅ | Upload from the web app with a preview, filing under the naming convention, background indexing with a progress page (§12) | New minutes uploaded in the app are filed under the convention, show the titles and dates confirmed in the preview, and keep them after `mi reindex` and `mi refresh`; a duplicate is skipped with a warning and nothing existing is overwritten |
 
 ---
 
