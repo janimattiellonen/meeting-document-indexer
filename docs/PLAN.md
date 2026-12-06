@@ -9,6 +9,7 @@ machine; no document content ever leaves it.
   - built: full-text search with Voikko base forms (§8), the meeting list and details, and the original documents;
   - the board endpoint came with Phase 6.
 - **Phase 4 (frontend):** search, a meeting list, and a meeting page with the PDF.
+- **Phase 5 (semantic search):** specified in §8 "Semantic search", not built yet.
 - **Phase 6 (people and boards):** the boards still need checking against a couple of known years.
   What it does and what it found in the full run:
   - **Meeting types come from the text.** The model gave nearly half of the 126 documents the wrong
@@ -340,8 +341,9 @@ more authoritative than attendance.
      so no threshold separates them.
    - Wrongly merging two people is worse than one person having two spellings, which
      `mi people merge` fixes by hand (Phase 6).
-7. **Embed** topics (title + decisions + summary) and chunks (~800-token windows of page text)
-   using `embed.py`.
+7. **Embed** topics (title, decisions and summary) and chunks with `embed.py` (Phase 5), before the
+   write transaction. If it fails, the document is stored without vectors for `mi embed` to fill in
+   (§8 "Semantic search").
 8. **Write** everything for the document in one transaction: delete the old rows, insert the new ones.
    Connections use autocommit, so each document's transaction commits on its own. Otherwise
    psycopg's implicit transaction would hold every document until the run ends.
@@ -429,14 +431,116 @@ One document must never hold up a run, and nothing a run skips may go unrecorded
     matching meetings.
   - **Still missed:** synonyms and related wording (*nettisivut* ↔ *kotisivu-uudistus*), which
     embeddings (Phase 5) cover.
-- **Semantic:** `embed(q)`, then cosine distance on `topics.embedding` and `chunks.embedding`.
-  This catches synonyms and compound words (*nettisivut* ↔ *kotisivu-uudistus*).
-- **Hybrid:** merge both lists with Reciprocal Rank Fusion (k = 60) and group hits by meeting.
-- **Rerank (Phase 5):** the top 50 go through `bge-reranker-v2-m3`, and the top 20 are returned.
+- **Semantic, hybrid and reranking (Phase 5):** see "Semantic search" below.
 - **Filters:** date range / year, meeting type, person (attended), has-decision.
 - **Sort:** relevance (default) or **date ascending**, which answers "when did this first come up".
 - Each hit returns the meeting, the matching topic with a highlighted snippet, the page number and
   a document link.
+
+### Semantic search (Phase 5)
+
+Full-text search finds the query's words in any inflected form, but not other wording for the same
+thing: *nettisivut* doesn't find *kotisivu-uudistus*. Semantic search compares meanings instead.
+`bge-m3` turns the query and every agenda item and text chunk into a vector (an embedding), and the
+nearest ones match.
+
+**Measured** with `bge-m3` in Ollama, on the 1,559 agenda items and 393 text chunks indexed now:
+
+- **Speed:** embedding all of them takes 37 s. A query takes 30–120 ms with the model loaded, and
+  1.4 s if Ollama has to load it first. The vectors are normalized, so cosine similarity is their
+  dot product.
+- **Unrelated queries score low:** *qwertyuiop*, *avaruusraketin laukaisu* and *pizzan resepti*
+  score at most 0.40 against any item. Queries about real subjects score 0.49–0.71 for their best
+  item.
+- **The number of close items varies a lot by query:** *jäsenmaksun korotus* has 192 items at 0.50
+  or more, *nettisivut* 20, and *t-paidat* none (its best is 0.49; full-text search finds it). So a
+  fixed similarity threshold only screens out unrelated queries. The number of results is bounded
+  separately, and judging relevance is the reranker's job.
+
+**Principles:**
+
+- **Meaning adds to word matches and never hides one.** Every meeting that full-text search finds
+  stays in the results. Matches found only by meaning are added if they pass the cutoffs below.
+- **Search keeps working without Ollama.** If the query can't be embedded within 10 s, search uses
+  full-text only and logs a warning, as it does without Voikko. The response says so
+  (`semantic: false`), and the search page tells the user.
+- **One embedding function**, `embed.py`, for indexing and for queries (§2).
+- **Each stored vector records its model** (`embedding_model`), since vectors from different models
+  can't be compared. Search uses only vectors from `EMBED_MODEL`, and `mi status` reports the rest.
+
+**Embedding (pipeline step 7):**
+
+- An agenda item is embedded as its title, decision and description, one per line. A chunk is
+  embedded as stored: at most 3,000 characters, about 900 tokens, well within bge-m3's 8,192.
+- It runs in the indexing process after the analysis and before the write transaction, so no
+  transaction waits on it. It takes under a second per document.
+- **If embedding fails, the document is stored without vectors** and the run continues, with a
+  warning in the log and in the document's result. A 90-second LLM extraction isn't thrown away
+  for a step that `mi embed` redoes in seconds.
+- `mi embed` embeds the agenda items and chunks that have no vector from `EMBED_MODEL`, without the
+  LLM. `--all` re-embeds everything. The whole corpus takes under a minute.
+- `mi status` reports items and chunks without a vector from `EMBED_MODEL` and says to run
+  `mi embed`, as it does for missing base forms.
+- The columns hold 1,024 dimensions. A model with a different size is refused with a clear error;
+  switching to one needs a migration.
+
+**Hybrid search:**
+
+- **Four ranked lists,** each with the search filters applied:
+  1. agenda items that match the words, ranked by `ts_rank_cd` (as now);
+  2. text chunks that match the words;
+  3. the 50 agenda items nearest the query;
+  4. the 20 text chunks nearest the query.
+- **Cutoffs for lists 3 and 4:** an item's similarity must be at least 0.45, and within 0.05 of the
+  query's best item. A cutoff relative to the best item follows how each query's scores spread.
+  These are starting values, tuned with the regression queries (§13).
+- **Reciprocal Rank Fusion by meeting:** in each list, a meeting ranks by its best item. Its score
+  is the sum of weight / (60 + rank) over the four lists. The chunk lists weigh half, as text
+  matches do now.
+- Up to 50 meetings, as now. Sorting by date sorts the same meetings.
+- Nearest-neighbour queries with filters use pgvector's iterative index scan
+  (`hnsw.iterative_scan`), so a filter can't leave a list short.
+- **Each agenda item and text snippet says how it matched:** `match: "words"`, highlighted as now,
+  or `match: "meaning"`, with no highlights and the start of the text as the snippet. An item found
+  both ways is `words`.
+- A meeting shows its agenda items that match the words or the meaning, in document order. Text
+  snippets are shown only when no agenda item is, as now.
+
+**Reranker:**
+
+- `BAAI/bge-reranker-v2-m3`, a cross-encoder run with `sentence-transformers` on the GPU (MPS),
+  reads the query together with each candidate item and scores how well the item matches it.
+- **The candidates are the 50 items with the best fusion scores.** An item's score is computed like
+  a meeting's, from its own ranks in the lists it is in.
+- **Relevance order** follows each meeting's best reranker score. Meetings found by words with no
+  item among the candidates follow, in fusion order.
+- **Items found only by meaning are dropped** if they score below a cutoff or aren't among the
+  candidates. Word matches are reordered but never dropped.
+- The API loads the model on the first search. If it can't be loaded, search uses the hybrid order
+  and logs a warning.
+- **It needs a download:** the model (about 2.3 GB from Hugging Face), `torch` and
+  `sentence-transformers`. After the first download, `HF_HUB_OFFLINE=1` (§14) keeps it from
+  contacting Hugging Face again.
+- **It stays only if it helps.** The step reports the regression queries with and without it.
+  Setting `RERANK_MODEL` empty turns it off.
+
+**Search page:**
+
+- An agenda item found by meaning shows the label "aiheeltaan lähellä" in place of highlights, so
+  it's clear why it's listed when none of the search words appear in it.
+- With `semantic: false`, a line above the results says: "Merkityshaku ei ole nyt käytössä, joten
+  tulokset löytyivät vain hakusanoilla."
+- The introduction adds that search also finds other wording: *nettisivut* also finds
+  *kotisivu-uudistus*.
+
+**Order of work.** Each step is usable on its own:
+
+1. Embeddings: `embed.py`, pipeline step 7, the `embedding_model` columns, `mi embed` and
+   `mi status`. Search doesn't change yet.
+2. Hybrid search: the four lists and the fusion, `match` and `semantic` in the API, the search page,
+   the regression queries and `mi eval-search` (§13), which compares word and hybrid search.
+3. The reranker, measured against step 2 with the regression queries. The download is approved
+   before this step starts.
 
 ---
 
@@ -460,6 +564,8 @@ One document must never hold up a run, and nothing a run skips may go unrecorded
   filters; `/api/meetings/{id}`; `/api/documents/{id}/file`; `/api/people`, `/api/people/{id}`,
   `/api/boards` and `/api/boards/{year}`; and `/api/uploads` except the confirmation (§12). The
   `person` search filter isn't built.
+- Phase 5 adds `semantic` to the search response and `match` to each agenda item and text snippet
+  (§8 "Semantic search").
 - The API binds to `127.0.0.1` only.
 - The OpenAPI schema is exported to `frontend/app/api/schema.d.ts` with a `pnpm gen:api` script.
 
@@ -801,7 +907,17 @@ Each step is usable on its own:
   in the eval.
 - **Frontend:** Vitest + Testing Library for components and loaders, with a mocked API.
 - **Search relevance:** a small list of queries with expected meetings (e.g. *nettisivut*,
-  *t-paidat*, *hallitus 2019*), checked as a regression test.
+  *t-paidat*, *hallitus 2019*), checked as a regression test (Phase 5):
+  - **The queries are real content,** so they live in `data/eval/search.toml`, gitignored like the
+    golden set. Each query lists the documents that must be among its first results (10 by default)
+    and why it is there: other wording, a compound word, an inflected form or a name. Documents are
+    named by their path under `DOCS_ROOT`, which survives reindexing, unlike meeting ids. A query
+    can instead expect no results, like *qwertyuiop*.
+  - `mi eval-search` runs every query with words only, hybrid, and reranked once the reranker
+    exists. It prints the rank of each expected document in each, so a change shows what it gains
+    and what it loses.
+  - Synthetic versions of the cases go into pytest, with a fake embedding function in place of
+    Ollama.
 
 ---
 
